@@ -52,6 +52,28 @@ async function checkNativeTransport(releaseRoot: string) {
     transport.close();
   }
 }
+/**
+ * A restarted process reports the update result; the process that is still
+ * running that update must not. It briefly observes its own 'restarting' phase
+ * and would compare its old manifest with the target, which reported every
+ * successful update as rolled_back — and deleted upgrade.json, so the launcher
+ * stopped gating the new release on health.
+ */
+export function reportsRestartRecovery(state: {
+  stopping: boolean;
+  upgrading: boolean;
+  ready: boolean;
+  pending: number;
+  phase?: string;
+}) {
+  return (
+    !state.stopping &&
+    !state.upgrading &&
+    state.ready &&
+    state.pending === 0 &&
+    state.phase === 'restarting'
+  );
+}
 export async function selfTest(releaseRoot: string) {
   const manifest = await readManifest(releaseRoot);
   await checkNativeTransport(releaseRoot);
@@ -341,7 +363,21 @@ export async function runManager(root: string) {
           status = await heartbeat();
         }
         const upgrade = await jsonFile<any>(join(root, 'upgrade.json'), null);
-        if (ready && !pending.size && status.control?.update?.phase === 'restarting') {
+        // Only a process that booted from a release reports recovery. While this
+        // process is still running the update it reported 'restarting' itself, so
+        // its own (old) manifest must never be compared with the target: that
+        // race reported every successful update as rolled_back, deleted
+        // upgrade.json so the launcher stopped gating on health, and left the
+        // console stuck on a rollback the node never performed.
+        if (
+          reportsRestartRecovery({
+            stopping,
+            upgrading: !!upgrading,
+            ready,
+            pending: pending.size,
+            phase: status.control?.update?.phase,
+          })
+        ) {
           const recovery = upgrade || {
             requestId: status.control.update.id,
             version: status.control.update.version,

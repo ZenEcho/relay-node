@@ -9,6 +9,7 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import { saveJson, managementSocket } from '../../apps/worker/src/runtime/release.js';
+import { reportsRestartRecovery } from '../../apps/worker/src/runtime/manager.js';
 const exec = promisify(execFile);
 async function until(check: () => Promise<boolean>, timeout = 15000) {
   const end = Date.now() + timeout;
@@ -175,6 +176,10 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
       response.end('{"ok":true}');
     } else if (request.url?.endsWith('/report')) {
       Object.assign(control.update, body);
+      // 线上每一次更新都在 'restarting' 之后被旧进程误报成 rolled_back：旧进程还在
+      // 跑更新任务时，自己的心跳会先看到这个阶段。这里把响应压慢，稳定复现那个窗口——
+      // 旧进程不能拿自己的旧版本去和更新目标比较。
+      if (body.phase === 'restarting') await delay(400);
       response.end('{"ok":true}');
     } else response.end('{"ok":true}');
   });
@@ -334,6 +339,24 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
     ),
     false,
   );
+});
+test('only a process that booted outside the update task reports update recovery', () => {
+  const restarted = {
+    stopping: false,
+    upgrading: false,
+    ready: true,
+    pending: 0,
+    phase: 'restarting',
+  };
+  assert.equal(reportsRestartRecovery(restarted), true, '重启后的新进程报告 completed/rolled_back');
+  // 线上每一次更新都在这里误报：旧进程还在跑更新任务时，自己的心跳先看到 restarting，
+  // 于是拿旧 manifest 和更新目标比较，报成「新版启动检查失败」，还删掉 upgrade.json。
+  assert.equal(reportsRestartRecovery({ ...restarted, upgrading: true }), false, '执行更新的旧进程不能报告');
+  assert.equal(reportsRestartRecovery({ ...restarted, stopping: true }), false);
+  assert.equal(reportsRestartRecovery({ ...restarted, phase: 'installing' }), false);
+  assert.equal(reportsRestartRecovery({ ...restarted, phase: 'downloading' }), false);
+  assert.equal(reportsRestartRecovery({ ...restarted, ready: false }), false, '传输未就绪不能声称已通过启动检查');
+  assert.equal(reportsRestartRecovery({ ...restarted, pending: 1 }), false, '还有订单在处理中不能报告');
 });
 test('stable launcher automatically rolls back a candidate that exits before health confirmation', async (t) => {
   const root = await mkdtemp('/tmp/relay-rollback-');
