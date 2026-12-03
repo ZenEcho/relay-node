@@ -812,9 +812,8 @@ export class ProtocolEngine {
             const fields: Record<string, any> = {
               key: this.context.key,
               _stripe_version: STRIPE_VERSION,
-              // Stripe.js puts the client identity beside payment_method_data on
-              // the token request; keeping both copies is what the bundle does.
-              payment_user_agent: agent,
+              // payment_user_agent is only valid inside payment_method_data here:
+              // a top-level copy is rejected with parameter_unknown.
               'payment_method_data[type]': 'card',
               'payment_method_data[guid]': device.guid,
               'payment_method_data[muid]': device.muid,
@@ -1208,12 +1207,12 @@ export class ProtocolEngine {
     this.setStage('intent_ready');
     await this.command('authorize', { action: 'stripe_confirm' });
     this.assignment.run.paymentSubmitted = true;
-    // The charge-creating call has to look like the browser that built the
-    // token: same device triple, same Stripe.js build, same referrer, and the
-    // SDK hand-off flag the card path sets. Without them Stripe sees a card
-    // confirmed by a client that never loaded Elements, which is what the
-    // issuer declined with do_not_honor on 2026-12-03.
-    const device = stripeDeviceIds(this.context);
+    // Everything about the browser (device triple, Stripe.js build, referrer,
+    // time on page) travels inside the confirmation token, which is the object
+    // Stripe designed to carry client-side data to the server. The confirm call
+    // itself may only name parameters the API accepts: it answers
+    // parameter_unknown for anything else, and a rejected confirm is a failed
+    // order at the last step before the charge.
     const confirmedIntent = await this.stripe(
       'Stripe 原 Intent 确认',
       '/v1/payment_intents/' + originalIntent.id + '/confirm',
@@ -1223,19 +1222,8 @@ export class ProtocolEngine {
         confirmation_token: this.context.confirmationToken,
         return_url: returnUrl,
         _stripe_version: STRIPE_VERSION,
-        payment_user_agent: paymentUserAgent(),
-        guid: device.guid,
-        muid: device.muid,
-        sid: device.sid,
-        referrer: CHAT,
-        use_stripe_sdk: 'true',
-        expected_payment_method_type: 'card',
-        ...Object.fromEntries(
-          Object.entries(paymentElementAttribution(this.context)).map(([k, v]) => [
-            `client_attribution_metadata[${k}]`,
-            v,
-          ]),
-        ),
+        'client_attribution_metadata[client_session_id]': this.context.clientSessionId,
+        'client_attribution_metadata[merchant_integration_source]': 'elements',
       },
     );
     if (

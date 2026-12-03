@@ -1079,7 +1079,21 @@ test('production without a Stripe provider creates one API token before the auth
     fields.get('payment_method_data[payment_user_agent]')!,
     /^stripe\.js\/a085eabb77; stripe-js-v3\/a085eabb77; payment-element; deferred-intent$/,
   );
-  assert.equal(fields.get('payment_user_agent'), fields.get('payment_method_data[payment_user_agent]'));
+  // The token endpoint validates parameter names literally: Stripe answered
+  // parameter_unknown for a top-level payment_user_agent on 2026-12-03. Every
+  // top-level key below is either in Stripe.js's own request or proven by a
+  // production capture; adding one is a deliberate, tested decision.
+  assert.deepEqual(
+    [...fields.keys()]
+      .filter(
+        (key) =>
+          !key.startsWith('payment_method_data[') &&
+          !key.startsWith('client_attribution_metadata[') &&
+          !key.startsWith('client_context['),
+      )
+      .sort(),
+    ['_stripe_version', 'key', 'set_as_default_payment_method', 'setup_future_usage'].sort(),
+  );
   assert.equal(
     fields.get('_stripe_version'),
     '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1',
@@ -1094,22 +1108,29 @@ test('production without a Stripe provider creates one API token before the auth
   assert.equal(intent.length, 1);
   assert.ok(result.requests.indexOf(tokens[0]) < result.requests.indexOf(merchant[0]));
   assert.ok(result.requests.indexOf(merchant[0]) < result.requests.indexOf(intent[0]));
-  // The charge has to name the same device and client as the token that minted
-  // it; a confirmation without them is what the issuer answered do_not_honor.
+  // The charge-creating call may only name parameters the Stripe API accepts.
+  // It answers parameter_unknown for anything else (payment_user_agent was
+  // rejected on 2026-12-03), and the browser identity already travels in the
+  // confirmation token, so this body stays on the proven set.
   const confirmFields = new URLSearchParams(intent[0].body);
-  const minted = result.assignment.context.stripeDevice!;
-  assert.equal(confirmFields.get('guid'), minted.guid);
-  assert.equal(confirmFields.get('muid'), minted.muid);
-  assert.equal(confirmFields.get('sid'), minted.sid);
-  assert.equal(confirmFields.get('guid'), fields.get('payment_method_data[guid]'));
-  assert.equal(confirmFields.get('muid'), fields.get('payment_method_data[muid]'));
-  assert.equal(confirmFields.get('sid'), fields.get('payment_method_data[sid]'));
-  assert.equal(confirmFields.get('payment_user_agent'), fields.get('payment_method_data[payment_user_agent]'));
-  assert.equal(confirmFields.get('use_stripe_sdk'), 'true');
-  assert.equal(confirmFields.get('expected_payment_method_type'), 'card');
-  assert.equal(confirmFields.get('referrer'), 'https://chatgpt.com');
+  assert.deepEqual(
+    [...confirmFields.keys()].sort(),
+    [
+      '_stripe_version',
+      'client_attribution_metadata[client_session_id]',
+      'client_attribution_metadata[merchant_integration_source]',
+      'client_secret',
+      'confirmation_token',
+      'key',
+      'return_url',
+    ].sort(),
+  );
+  assert.equal(confirmFields.get('confirmation_token'), result.assignment.context.confirmationToken);
   assert.equal(confirmFields.get('client_attribution_metadata[merchant_integration_source]'), 'elements');
-  assert.equal(confirmFields.get('client_attribution_metadata[elements_session_id]'), fields.get('client_attribution_metadata[elements_session_id]'));
+  const minted = result.assignment.context.stripeDevice!;
+  assert.equal(fields.get('payment_method_data[guid]'), minted.guid);
+  assert.equal(fields.get('payment_method_data[muid]'), minted.muid);
+  assert.equal(fields.get('payment_method_data[sid]'), minted.sid);
   assert.deepEqual(
     result.commands
       .filter(
