@@ -1,6 +1,6 @@
 {
   "name": "@relay/node",
-  "version": "0.1.54",
+  "version": "0.1.55",
   "description": "Relay independent execution node and SDK",
   "type": "module",
   "main": "dist/sdk.js",

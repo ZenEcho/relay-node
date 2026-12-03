@@ -42,6 +42,7 @@ import {
   hasUsableAccessToken,
   isExpiredAccessToken,
   refreshExpiredAccessToken,
+  sessionRefreshFailure,
   tokenClaims,
 } from './session-refresh.js';
 import { creditQuantity, isCreditPaymentPlan, paymentPlan } from '../../../../packages/rules/src/plans.js';
@@ -108,6 +109,19 @@ function revokedAccessToken(output: { status: number; data?: any }) {
   );
 }
 
+// Upstream errors come in several shapes; `detail` is usually an object, so
+// interpolating it directly logged "HTTP 401：[object Object]" and hid the fact
+// that the account's access token was gone.
+function upstreamMessage(data: any, fallback: string) {
+  const detail = data?.detail;
+  const candidates = [
+    data?.error?.message,
+    typeof detail === 'string' ? detail : undefined,
+    detail?.message,
+    data?.message,
+  ];
+  return candidates.find((value) => typeof value === 'string' && value.trim()) || fallback;
+}
 // A guard that no retry can satisfy: report it once with retryable=false so the
 // console stops the order instead of replaying the same checkout.
 function terminal(message: string) {
@@ -444,6 +458,11 @@ export class ProtocolEngine {
                 ...(renewed.currentIat ? { currentIat: renewed.currentIat } : {}),
               },
             );
+          if (revokedAccessToken(output) && grant && !renewed)
+            // 带 Sentinel 的写请求必须有 Bearer：纯 Cookie 重放只会换回
+            // 「Unauthorized - Access token is missing」，把真正的原因（登录会话
+            // 已失效）埋掉。直接按会话失效结束，让客户重新导出 Session。
+            throw sessionRefreshFailure('Bearer 已被吊销，登录 Cookie 当前没有可用 accessToken');
           if (revokedAccessToken(output)) {
             const cookieOnly = { ...input.headers };
             delete cookieOnly.authorization;
@@ -483,9 +502,7 @@ export class ProtocolEngine {
         }
         if (integrationFailure) throw integrationFailure;
         if (output.status < 200 || output.status >= 300) {
-          const message = egressProbe
-            ? name
-            : output.data?.error?.message || output.data?.detail || output.data?.message || name;
+          const message = egressProbe ? name : upstreamMessage(output.data, name);
           const failure = new UpstreamError(`HTTP ${output.status}：${message}`, output.status, output.data);
           // Stripe states whether the identical request may be replayed. Treat
           // an explicit false as final (a retry would spend another card), and

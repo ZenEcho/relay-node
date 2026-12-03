@@ -170,6 +170,42 @@ test('an expired Bearer is not replayed', async () => {
 // 撞上 token_revoked 后，v0.1.52 会把 Bearer 换成登录 Cookie 当前那枚再重放，但
 // 授权绑定哈希了旧的 accessToken，重放前的本地复核直接把已签发的授权判为无效，
 // 整个付款阶段以"Sentinel 授权无效：签发后本单凭证或环境发生变化"失败。
+// 线上实证（2026-12-03 19:44 的两单）：Bearer 被吊销、刷新被拒、Cookie 当前也没有
+// 可用令牌时，带 Sentinel 的建单请求仍被换成纯 Cookie 重放，上游回
+// 「Unauthorized - Access token is missing」，日志里只剩 HTTP 401：[object Object]。
+test('a granted write without a renewable Bearer fails as a revoked Session', async () => {
+  const f = fixture({ fresh: null });
+  const context = f.engine.context;
+  await authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', async () => ({
+    flow: 'chatgpt_checkout' as const,
+    observerFlow: 'chatgpt_checkout' as const,
+    pageUrl: 'https://chatgpt.com/',
+    deviceId: context.environment.deviceId,
+    environmentId: context.environment.id,
+    accountId: context.accountId!,
+    token: 'sentinel-main-token',
+    issuedAt: new Date(Date.now() - 1000).toISOString(),
+    expiresAt: new Date(Date.now() + 60000).toISOString(),
+  }));
+  await assert.rejects(
+    (f.engine as any).rawChat('创建支付链接', '/backend-api/payments/checkout', { entry_point: 'x' }),
+    { code: 'SESSION_REVOKED' },
+  );
+  assert.deepEqual(
+    f.seen.map((request: any) => request.url.replace('https://chatgpt.com', '')),
+    ['/backend-api/payments/checkout', '/api/auth/session'],
+    '没有可用令牌时不再发一次注定失败的纯 Cookie 写请求',
+  );
+});
+
+test('an upstream error object is reported by its message instead of [object Object]', async () => {
+  const f = fixture({ rejection: { detail: { message: 'Unauthorized - Access token is missing' } } });
+  await assert.rejects(
+    () => f.send(),
+    (error: any) => error.status === 401 && /Unauthorized - Access token is missing/.test(error.message),
+  );
+});
+
 test('a revoked Bearer replay keeps the Sentinel grant issued for the same order', async () => {
   const f = fixture();
   const context = f.engine.context;
