@@ -2,6 +2,7 @@ import { trace } from '../../../../packages/runtime/src/audit.js';
 import { redact } from '../../../../packages/rules/src/privacy.js';
 import { verifySessionIdentity } from './credentials.js';
 import type { ExecutionServices } from './services.js';
+import { cancelSubscriptionRenewal } from './subscription-renewal.js';
 import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
 export async function cleanupExecution(services: ExecutionServices) {
   throwIfExecutionAborted(services.signal);
@@ -196,21 +197,7 @@ export async function cleanupExecution(services: ExecutionServices) {
     if (result.success !== true) throw new Error('商户尚未确认原订阅完成登记');
   });
   await perform('cancel', config.cancel, async () => {
-    if (!services.context.accountId) throw new Error('缺少原 account_id');
-    const current = await authenticated(
-      '查询原订阅续费状态',
-      '/backend-api/subscriptions?account_id=' + encodeURIComponent(services.context.accountId),
-    );
-    const subscription = current.subscription || current;
-    if (subscription.will_renew !== false)
-      await authenticated('取消原账号自动续费', '/backend-api/subscriptions/cancel', {
-        account_id: services.context.accountId,
-      });
-    const check = await authenticated(
-      '核验自动续费已取消',
-      '/backend-api/subscriptions?account_id=' + encodeURIComponent(services.context.accountId),
-    );
-    if ((check.subscription || check).will_renew !== false) throw new Error('取消请求未取得已关闭续费的确认');
+    await cancelSubscriptionRenewal(authenticated, services.context.accountId);
     services.context.renewalStatus = 'cancelled';
   });
   await perform('invoices', config.invoices, async () => {

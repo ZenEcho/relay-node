@@ -308,6 +308,8 @@ async function execute(
     returnedCheckoutId?: string;
     apiStatus?: number;
     active?: boolean;
+    delinquentSubscription?: { willRenew?: boolean; cancellationUnconfirmed?: boolean };
+    paymentEnabled?: boolean;
     resumed?: boolean;
     demo?: boolean;
     authorizer?: SentinelAuthorizer;
@@ -406,7 +408,7 @@ async function execute(
         : {}),
     },
     mode: 'execute',
-    paymentEnabled: true,
+    paymentEnabled: options.paymentEnabled ?? true,
     demo: options.demo ?? true,
     billing: {
       name: 'Test',
@@ -432,6 +434,7 @@ async function execute(
     cvc: '123',
   };
   let sdkRequest: any, activeChecks = 0;
+  let willRenew = options.delinquentSubscription?.willRenew;
   class Transport extends DemoTransport {
     constructor() {
       super(0);
@@ -511,9 +514,30 @@ async function execute(
             data: { message: 'account denied' },
           };
         const response = await super.request(input);
-        response.data.accounts.default.entitlement.has_active_subscription = !!options.active;
-        response.data.accounts.default.account.plan_type = options.active ? 'plus' : 'free';
+        const account = response.data.accounts.default;
+        const active = Boolean(options.active || options.delinquentSubscription);
+        account.entitlement.has_active_subscription = active;
+        account.account.plan_type = active ? 'plus' : 'free';
+        if (options.delinquentSubscription) {
+          Object.assign(account.entitlement, {
+            is_delinquent: true,
+            subscription_id: 'sub_old',
+            subscription_plan: 'chatgptplusplan',
+          });
+          account.last_active_subscription = { subscription_id: 'sub_old', will_renew: willRenew };
+        }
         return response;
+      }
+      if (options.delinquentSubscription && url.pathname === '/backend-api/subscriptions') {
+        assert.equal(url.searchParams.get('account_id'), 'demo-account');
+        assert.equal(input.headers?.['chatgpt-account-id'], 'demo-account');
+        return { status: 200, headers: {}, body: '', data: { subscription: { will_renew: willRenew } } };
+      }
+      if (options.delinquentSubscription && url.pathname === '/backend-api/subscriptions/cancel') {
+        assert.deepEqual(JSON.parse(input.body!), { account_id: 'demo-account' });
+        assert.equal(input.headers?.['chatgpt-account-id'], 'demo-account');
+        if (!options.delinquentSubscription.cancellationUnconfirmed) willRenew = false;
+        return { status: 200, headers: {}, body: '', data: { success: true } };
       }
       if (url.pathname.endsWith('/elements/sessions') && (options.elementsShape || options.elements)) {
         const response = await super.request(input);
@@ -963,8 +987,82 @@ for (const resumed of [false, true]) {
     assert.match(result.finish.error, /已有有效订阅/);
     assert.ok(!result.commands.some((c) => ['card', 'authorize'].includes(c.action)));
     assert.ok(!result.requests.some((r) => r.url.includes('/payments/checkout')));
+    assert.ok(!result.requests.some((r) => r.url.includes('/subscriptions')));
   });
 }
+
+const subscriptionPath = '/backend-api/subscriptions';
+const cancelSubscriptionPath = subscriptionPath + '/cancel';
+const createCheckoutPath = '/backend-api/payments/checkout';
+
+for (const willRenew of [true, false]) {
+  test(`a delinquent subscription with will_renew=${willRenew} is checked before creating a checkout`, async () => {
+    const result = await execute({
+      demo: false,
+      authorizer: boundAuthorizer,
+      hasLoginSession: true,
+      credentialUserEmail: 'session@example.invalid',
+      refreshResponse: { status: 200, data: refreshedLoginSession },
+      delinquentSubscription: { willRenew },
+    });
+    assert.equal(result.finish.status, 'completed', result.finish.error);
+    const paths = result.requests.map((request) => new URL(request.url).pathname);
+    assert.deepEqual(paths.filter((path) => [subscriptionPath, cancelSubscriptionPath, createCheckoutPath].includes(path)), [
+      subscriptionPath, ...(willRenew ? [cancelSubscriptionPath] : []), subscriptionPath, createCheckoutPath,
+    ]);
+    const ready = result.commands.find((command) => command.action === 'checkpoint' && command.body.stage === 'subscription_ready');
+    assert.equal(ready?.body.context.preCheckoutRenewalCancelled, true);
+    assert.equal(ready?.body.context.originalSubscription.has_active_subscription, true);
+    assert.equal(result.finish.context.renewalStatus, undefined);
+  });
+}
+
+for (const [options, count, message] of [
+  [{}, 0, /无法确认原订阅的续费状态/],
+  [{ willRenew: true, cancellationUnconfirmed: true }, 1, /未取得已关闭续费的确认/],
+] as const) {
+  test(`delinquent subscription recovery stops before checkout when ${message.source}`, async () => {
+    const result = await execute({ delinquentSubscription: options });
+    assert.equal(result.finish.status, 'failed');
+    assert.equal(result.finish.failureRetryable, false);
+    assert.match(result.finish.error, message);
+    const paths = result.requests.map((request) => new URL(request.url).pathname);
+    assert.equal(paths.filter((path) => path === cancelSubscriptionPath).length, count);
+    assert.ok(!paths.includes(createCheckoutPath));
+    assert.ok(!result.commands.some((command) => ['card', 'authorize'].includes(command.action)));
+  });
+}
+
+test('disabled payments do not change an existing delinquent subscription', async () => {
+  const result = await execute({
+    demo: false,
+    paymentEnabled: false,
+    delinquentSubscription: { willRenew: true },
+  });
+  assert.equal(result.finish.status, 'failed');
+  assert.ok(!result.requests.some((request) => request.url.includes('/subscriptions')));
+});
+
+test('a checkout created after cancellation can resume without changing the old subscription', async () => {
+  const first = await execute({ delinquentSubscription: { willRenew: true } });
+  const created = first.commands.find((command) => command.action === 'checkpoint' && command.body.stage === 'elements_ready')!;
+  const initialContext: RuntimeContext = created.body.context;
+  initialContext.checkoutResume = {
+    sourceRunId: 'first-run', checkoutId: initialContext.checkout!.id, kind: 'prepayment_retry',
+  };
+  const second = await execute({
+    initialContext,
+    checkoutReadResponse: {
+      status: 200, headers: {}, body: '', data: { checkout_session: {
+        id: initialContext.checkout!.id, account_id: 'demo-account', status: 'open', payment_status: 'unpaid',
+      } },
+    },
+  });
+  assert.equal(second.finish.status, 'completed', second.finish.error);
+  const paths = second.requests.map((request) => new URL(request.url).pathname);
+  assert.ok(!paths.includes(cancelSubscriptionPath));
+  assert.ok(!paths.includes(createCheckoutPath));
+});
 
 test('production execution without a real Sentinel adapter stops before checkout or card access', async () => {
   const result = await execute({ demo: false });

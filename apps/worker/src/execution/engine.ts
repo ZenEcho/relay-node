@@ -6,7 +6,8 @@ import {
 } from './hosted-checkout.js';
 import type { SentinelFlow, SentinelAuthorizer } from '../../../../packages/contracts/src/sentinel.js';
 import type { ExecutionServices } from './services.js';
-import { preflightExecution, sampleExecutionEgress } from './preflight.js';
+import { originalSubscriptionAllowsCheckout, preflightExecution, sampleExecutionEgress } from './preflight.js';
+import { cancelSubscriptionRenewal } from './subscription-renewal.js';
 import { egressProbeUrls } from '../../../../packages/runtime/src/egress.js';
 import { reconcilePayment } from './reconcile.js';
 import { acknowledgeVerification } from './verification-receipt.js';
@@ -449,9 +450,9 @@ export class ProtocolEngine {
       }, grant)
     ).data;
   }
-  private async createCheckout(requested: CheckoutMode, currency: string) {
+  private async createCheckout(requested: CheckoutMode, currency: string, planName: string) {
     const body = (mode: CheckoutMode) => ({
-      plan_name: paymentPlan(this.assignment.run.workflow.plan).planName,
+      plan_name: planName,
       billing_details: { country: this.context.environment.country, currency },
       ...(mode === 'hosted'
         ? { checkout_ui_mode: 'hosted', cancel_url: CHAT + '/#pricing' }
@@ -569,11 +570,12 @@ export class ProtocolEngine {
         await this.reconcile();
         return;
       }
+      let cancelRenewal = false;
       if (this.context.checkoutResume) {
         this.setStage('card_replacement');
         await sampleExecutionEgress(this.services);
         if (!(await this.verifyResumedCheckout())) return;
-      } else await this.preflight();
+      } else cancelRenewal = await preflightExecution(this.services);
       if (!this.assignment.paymentEnabled && !this.assignment.demo)
         throw new Error('真实付款未启用：请检查服务端 COMMIT_PAYMENTS 配置');
       const billing = this.assignment.billing;
@@ -591,6 +593,7 @@ export class ProtocolEngine {
         throw new Error('请配置完整的默认账单地址，或等待预备地址就绪');
       if (!this.context.checkout) {
         this.setStage('checkout');
+        const { planName } = paymentPlan(this.assignment.run.workflow.plan);
         const explicitCurrency = this.assignment.run.order.cdkPaymentCurrency;
         const currency =
           explicitCurrency && explicitCurrency !== '-'
@@ -603,6 +606,12 @@ export class ProtocolEngine {
         if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency))
           throw new Error('结账币种必须为三位大写货币代码');
         this.context.currency = currency;
+        if (cancelRenewal) {
+          this.setStage('subscription_check');
+          await cancelSubscriptionRenewal(this.services.chat, this.context.accountId, { requireKnownState: true });
+          this.context.preCheckoutRenewalCancelled = true;
+          await this.checkpoint('subscription_ready');
+        }
         // Pricing is an unprotected read. Obtain a separate grant only after
         // all reads, then scope it to this single checkout write.
         await this.requireSentinel('chatgpt_checkout');
@@ -611,7 +620,7 @@ export class ProtocolEngine {
         // checkout_ui_mode（或会话前缀）才是本单真实模式。
         const requested: CheckoutMode =
           this.assignment.run.workflow.checkoutMode === 'hosted' ? 'hosted' : 'custom';
-        const created = await this.createCheckout(requested, currency);
+        const created = await this.createCheckout(requested, currency, planName);
         if (
           modeFallbackBlocked(created.mode, this.assignment.run.workflow.checkoutModeFallbackFrom)
         )
@@ -1108,9 +1117,6 @@ export class ProtocolEngine {
         });
     }
   }
-  private async preflight() {
-    return preflightExecution(this.services);
-  }
   private async requireSentinel(flow: SentinelFlow) {
     // Authorization is a step within its business phase, not a return to preflight.
     const prefix =
@@ -1177,7 +1183,7 @@ export class ProtocolEngine {
       !this.context.checkout || resume.checkoutId !== this.context.checkout.id ||
       !this.context.proxyVerified || !this.context.accountId || !this.context.session?.accessToken ||
       !this.context.billingEmailBinding || !this.context.originalSubscription ||
-      this.context.originalSubscription.has_active_subscription || !this.context.snapshot
+      !originalSubscriptionAllowsCheckout(this.context) || !this.context.snapshot
     ) throw new Error('原结账继续执行所需的账号、环境或报价不完整');
     if (resume.intentId) {
       const original = this.context.intent;

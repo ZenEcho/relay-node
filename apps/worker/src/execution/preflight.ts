@@ -4,6 +4,7 @@ import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancel
 import { bindBillingEmail, selectBillingEmail } from '../../../../packages/rules/src/billing-email.js';
 import { hasChatgptSessionCookie, verifySessionIdentity } from './credentials.js';
 import { UpstreamError } from './http-utils.js';
+import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 import {
   tokenClaims,
   accessTokenRemainingSeconds,
@@ -222,31 +223,59 @@ export async function preflightExecution(services: ExecutionServices) {
       });
   } else bindBillingEmail(services.context, 'chatgpt');
   services.assignment.billing = services.context.billing || undefined;
-  if (forceSessionRefresh || !services.context.originalSubscription) {
+  const { context, assignment } = services;
+  if (
+    forceSessionRefresh ||
+    !context.originalSubscription ||
+    (!context.checkout && context.originalSubscription.is_delinquent === true)
+  ) {
     services.setStage('subscription_check');
     const info = await services.chat(
       '查询原账号订阅',
       '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
     );
     const accounts = Object.values(info.accounts || {}) as any[];
-    const selected = services.context.accountId
-      ? accounts.find((a) => (a.account?.account_id || a.account?.id) === services.context.accountId)
+    const expectedAccountId =
+      context.accountId || context.session?.account?.id || context.session?.account?.account_id;
+    const selected = expectedAccountId
+      ? accounts.find((a) => (a.account?.account_id || a.account?.id) === expectedAccountId)
       : info.accounts?.default || accounts[0];
     const accountId = selected?.account?.account_id || selected?.account?.id;
     if (!accountId) throw new Error('订阅查询未返回原账号');
-    if (services.context.accountId && services.context.accountId !== accountId)
-      throw new Error('订阅账号与原凭证不一致');
-    if (forceSessionRefresh)
-      verifySessionIdentity(services.context, {
-        accessToken: services.context.session?.accessToken,
+    const entitlement = selected.entitlement || {};
+    if (forceSessionRefresh || entitlement.is_delinquent === true)
+      verifySessionIdentity(context, {
+        accessToken: context.session?.accessToken,
         account: selected.account,
         user: info.user,
       });
-    services.context.accountId = accountId;
-    services.context.userId ||= info.user?.id;
-    services.context.originalSubscription = selected.entitlement || {};
+    if (
+      entitlement.has_active_subscription && entitlement.is_delinquent === true &&
+      !expectedAccountId && accounts.length !== 1
+    )
+      throw new Error('无法确认需要取消续费的原账号');
+    context.accountId = accountId;
+    context.userId ||= info.user?.id;
+    context.originalSubscription = entitlement;
+    delete context.preCheckoutRenewalCancelled;
   }
-  if (services.context.originalSubscription?.has_active_subscription)
+  if (!originalSubscriptionAllowsCheckout(context)) {
+    if (
+      context.originalSubscription?.has_active_subscription === true &&
+      context.originalSubscription.is_delinquent === true &&
+      !context.checkout && assignment.paymentEnabled
+    )
+      return true;
     throw new Error('账号已有有效订阅，请先核对套餐，执行器未发起新付款');
+  }
   await services.checkpoint('subscription_ready');
+  return false;
+}
+
+export function originalSubscriptionAllowsCheckout(context: RuntimeContext) {
+  return !context.originalSubscription?.has_active_subscription || (
+    context.originalSubscription.has_active_subscription === true &&
+    context.originalSubscription.is_delinquent === true &&
+    context.preCheckoutRenewalCancelled === true
+  );
 }

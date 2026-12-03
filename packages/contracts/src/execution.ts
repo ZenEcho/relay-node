@@ -78,6 +78,7 @@ export type RuntimeContext = {
     simulated: boolean;
   };
   originalSubscription?: Record<string, any>;
+  preCheckoutRenewalCancelled?: boolean;
   // Device identity minted by m.stripe.com through the order's own exit. It is
   // absent until the node registers it, and then it outranks the placeholder
   // UUIDs baked into the environment at creation time.
