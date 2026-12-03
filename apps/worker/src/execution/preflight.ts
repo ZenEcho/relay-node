@@ -7,6 +7,7 @@ import { UpstreamError } from './http-utils.js';
 import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 import {
   tokenClaims,
+  hasUsableAccessToken,
   accessTokenRemainingSeconds,
   rejectedSessionRefresh,
 } from './session-refresh.js';
@@ -38,14 +39,30 @@ async function refreshCheckoutSession(services: ExecutionServices) {
     // 只固定会话内容，Cookie 保留服务端最新状态：传输层的 Cookie 罐已经按
     // Set-Cookie 轮换过，回滚 context 里的数组只会和实际发出的 Cookie 脱节，
     // 反让重试拿到被轮换掉的旧登录票据。
-    context.session = submittedSession;
+    //
+    // 刷新被拒时 NextAuth 仍会返回"当前登录 Cookie 绑定的那枚 accessToken"，
+    // 它比提交的快照更接近服务端事实。只要没过期且身份一致就留用，别把唯一
+    // 还活着的令牌丢掉。
+    let adopted = submittedSession;
+    if (session && hasUsableAccessToken(session)) {
+      try {
+        verifySessionIdentity(
+          { ...context, accountId: submittedAccount, userId: submittedUser },
+          session,
+        );
+        adopted = { ...session, accessToken: session.accessToken || session.access_token };
+      } catch {
+        // 身份不符时以提交的会话为准，由后续受保护请求判定。
+      }
+    }
+    context.session = adopted;
     await services.log({
       name: 'Session 刷新未成功 · 沿用提交的 Session',
       status: 'succeeded',
       category: 'event',
       response: {
         reason,
-        accessTokenRemainingSeconds: accessTokenRemainingSeconds(submittedSession),
+        accessTokenRemainingSeconds: accessTokenRemainingSeconds(context.session),
         message: '强制刷新没有返回可用会话，继续使用提交过来的 Session；会话真的无效时由后续建单请求报错',
       },
     });

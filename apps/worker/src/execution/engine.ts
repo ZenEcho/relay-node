@@ -30,9 +30,20 @@ import { retryAfterMs } from '../../../../packages/rules/src/http.js';
 import { bindStripeCheckoutConfiguration } from './stripe-configuration.js';
 import { randomUUID } from 'node:crypto';
 import type { Assignment, Control } from '../runtime/controller.js';
-import { NativeTransportError, type Transport, type HttpInput } from '../transport/native.js';
-import { loadCredential } from './credentials.js';
-import { isExpiredAccessToken, refreshExpiredAccessToken } from './session-refresh.js';
+import {
+  NativeTransportError,
+  type Transport,
+  type HttpInput,
+  type TransportRequestOptions,
+  type TransportAttempt,
+} from '../transport/native.js';
+import { loadCredential, verifySessionIdentity } from './credentials.js';
+import {
+  hasUsableAccessToken,
+  isExpiredAccessToken,
+  refreshExpiredAccessToken,
+  tokenClaims,
+} from './session-refresh.js';
 import { creditQuantity, isCreditPaymentPlan, paymentPlan } from '../../../../packages/rules/src/plans.js';
 import {
   assertCreditCheckout,
@@ -89,6 +100,14 @@ function retryableAuthorize(error: unknown) {
   const status = e?.status || e?.statusCode || e?.httpResponse?.status || 0;
   return status === 0 || status === 429 || status >= 500;
 }
+// 上游认证中间件对"被吊销的 OAuth token"给出的固定错误码。
+function revokedAccessToken(output: { status: number; data?: any }) {
+  return (
+    output.status === 401 &&
+    [output.data?.error?.code, output.data?.detail?.code].includes('token_revoked')
+  );
+}
+
 // A guard that no retry can satisfy: report it once with retryable=false so the
 // console stops the order instead of replaying the same checkout.
 function terminal(message: string) {
@@ -98,6 +117,9 @@ function terminal(message: string) {
 }
 
 export class ProtocolEngine {
+  // 上游连"用 Cookie 当前令牌重试"都拒绝时，说明这枚 Bearer 不能被替换；此后
+  // 本次运行余下的请求直接按浏览器登录态只带 Cookie。
+  private cookieOnlyAuth = false;
   private context: RuntimeContext;
   private stage = 'preflight';
   private paid = false;
@@ -238,6 +260,37 @@ export class ProtocolEngine {
   private request(name: string, input: HttpInput, grant?: SentinelGrant) {
     return this.requestOn(this.transport, name, input, grant);
   }
+  /**
+   * 重新登录/换环境登录后，OpenAI 会立刻吊销旧 accessToken，而登录 Cookie 里已经
+   * 换成新的一枚；提交上来的 Session 快照往往还停在旧值。按浏览器的方式把 Cookie
+   * 当前绑定的 token 取回来，账号或用户对不上就不用。
+   */
+  private async renewRevokedToken(header: string): Promise<
+    { token: string; submittedIat?: number; currentIat?: number } | undefined
+  > {
+    const stale = header.replace(/^Bearer\s+/i, '');
+    try {
+      const session = await this.chat(
+        '重读登录 Session · 取当前 accessToken',
+        '/api/auth/session',
+        undefined,
+        { 'cache-control': 'no-cache' },
+      );
+      const token = session?.accessToken || session?.access_token;
+      if (!token || token === stale || !hasUsableAccessToken(session)) return undefined;
+      verifySessionIdentity(this.context, session);
+      this.context.session = { ...session, accessToken: token };
+      // 两个签发时间都不敏感，但能一眼看出"提交的令牌比 Cookie 的旧多少"，
+      // 是排查 token_revoked 的关键证据。
+      return {
+        token,
+        submittedIat: tokenClaims(stale).iat,
+        currentIat: tokenClaims(token).iat,
+      };
+    } catch {
+      return undefined;
+    }
+  }
   /** Secondary exit probe: its own short-lived transport keeps the task's queue free. */
   private async probeRequest(input: HttpInput) {
     const factory = this.probeTransport;
@@ -289,62 +342,115 @@ export class ProtocolEngine {
           throw new UpstreamError('上游仍在退避期限内，只保留原付款', 429, null);
         // The controller/audit round trip may outlive or invalidate a grant.
         grant?.assertValid();
-        const output = await executionOperation(this.control.signal, () =>
-          transport.request(input, {
-            ...(egressProbe
-              ? {
-                  retryBudgetMs: EGRESS_PROBE_BUDGET_MS,
-                  retryDelaysMs: EGRESS_PROBE_RETRY_DELAYS,
-                }
-              : {}),
-            onAttempt: async (attempt) => {
-              const event = transportAttempt(attempt);
-              if (!event) return;
-              await this.log({
-                traceId: event.attemptId,
-                name: '原生 HTTP 传输尝试',
-                category: 'http',
-                status:
-                  event.outcome === 'running'
-                    ? 'running'
-                    : event.outcome === 'succeeded' && (!event.httpStatus || event.httpStatus < 400)
-                      ? 'succeeded'
-                      : 'failed',
-                startedAt: event.startedAt,
-                ...(event.completedAt
-                  ? {
-                      completedAt: event.completedAt,
-                      durationMs: event.elapsedMs,
-                    }
-                  : {}),
-                request: {
-                  requestId: event.requestId,
-                  attempt: event.attempt,
-                  method: event.method,
-                  targetHost: event.targetHost,
-                },
-                response: event,
-                httpStatus: event.httpStatus,
-                ...(event.errorCode
-                  ? {
-                      error: event.errorCode,
-                      errorDetail: {
-                        code: event.errorCode,
-                        transportDiagnostic: event.diagnostic,
-                        retryStopReason: event.retryStopReason,
-                      },
-                    }
-                  : {}),
-              });
-              if (event.outcome === 'running') {
-                // The first attempt was checked immediately before transport dispatch.
-                // A retry needs a fresh check after its backoff.
-                if (event.attempt > 1) await this.assertActive();
-                grant?.assertValid();
+        const options: TransportRequestOptions = {
+          ...(egressProbe
+            ? {
+                retryBudgetMs: EGRESS_PROBE_BUDGET_MS,
+                retryDelaysMs: EGRESS_PROBE_RETRY_DELAYS,
               }
-            },
-          }),
+            : {}),
+          onAttempt: async (attempt: TransportAttempt) => {
+            const event = transportAttempt(attempt);
+            if (!event) return;
+            await this.log({
+              traceId: event.attemptId,
+              name: '原生 HTTP 传输尝试',
+              category: 'http',
+              status:
+                event.outcome === 'running'
+                  ? 'running'
+                  : event.outcome === 'succeeded' && (!event.httpStatus || event.httpStatus < 400)
+                    ? 'succeeded'
+                    : 'failed',
+              startedAt: event.startedAt,
+              ...(event.completedAt
+                ? {
+                    completedAt: event.completedAt,
+                    durationMs: event.elapsedMs,
+                  }
+                : {}),
+              request: {
+                requestId: event.requestId,
+                attempt: event.attempt,
+                method: event.method,
+                targetHost: event.targetHost,
+              },
+              response: event,
+              httpStatus: event.httpStatus,
+              ...(event.errorCode
+                ? {
+                    error: event.errorCode,
+                    errorDetail: {
+                      code: event.errorCode,
+                      transportDiagnostic: event.diagnostic,
+                      retryStopReason: event.retryStopReason,
+                    },
+                  }
+                : {}),
+            });
+            if (event.outcome === 'running') {
+              // The first attempt was checked immediately before transport dispatch.
+              // A retry needs a fresh check after its backoff.
+              if (event.attempt > 1) await this.assertActive();
+              grant?.assertValid();
+            }
+          },
+        };
+        let output = await executionOperation(this.control.signal, () =>
+          transport.request(input, options),
         );
+        // 浏览器每次带上的 Bearer 都取自"登录 Cookie 当前绑定的"那枚 token；节点带
+        // 的是提交快照里的旧值。用户重新登录会让旧 token 立刻判 token_revoked，而
+        // Cookie 一直有效。这里先按浏览器的方式把当前 token 从 Session 端点取回来重
+        // 放，取不到才退回只用 Cookie。认证中间件的 401 不会进 handler，写请求重放
+        // 不会重复扣款。
+        if (revokedAccessToken(output) && input.headers?.authorization) {
+          const replay = async (
+            headers: Record<string, string>,
+            name: string,
+            message: string,
+            evidence: Record<string, unknown> = {},
+          ) => {
+            await this.assertActive();
+            grant?.assertValid();
+            await this.log({
+              name,
+              category: 'event',
+              status: 'succeeded',
+              request: { method: input.method, path: pathname },
+              response: {
+                code: 'token_revoked',
+                auth: headers.authorization ? 'bearer' : 'cookie',
+                message,
+                ...evidence,
+              },
+            });
+            return executionOperation(this.control.signal, () =>
+              transport.request({ ...input, headers }, options),
+            );
+          };
+          const renewed = await this.renewRevokedToken(input.headers.authorization);
+          if (renewed)
+            output = await replay(
+              { ...input.headers, authorization: 'Bearer ' + renewed.token },
+              'accessToken 已吊销 · 改用 Session 当前令牌重试',
+              '提交快照里的 accessToken 已被上游吊销，改用登录 Cookie 当前的 accessToken 重放同一请求',
+              {
+                ...(renewed.submittedIat ? { submittedIat: renewed.submittedIat } : {}),
+                ...(renewed.currentIat ? { currentIat: renewed.currentIat } : {}),
+              },
+            );
+          if (revokedAccessToken(output)) {
+            const cookieOnly = { ...input.headers };
+            delete cookieOnly.authorization;
+            output = await replay(
+              cookieOnly,
+              'accessToken 已吊销 · 改用纯 Cookie 重试',
+              '取不到可用的 accessToken，按浏览器登录态只带 Cookie 重放同一请求',
+            );
+            if (output.status < 400) this.cookieOnlyAuth = true;
+          }
+        }
         throwIfExecutionAborted(this.control.signal);
         const integrationFailure = origin === STRIPE ? stripeIntegrationError(pathname, input.method, output) : undefined;
         capture(
@@ -411,7 +517,7 @@ export class ProtocolEngine {
         : path.startsWith('/backend-api/checkout_pricing_config/configs/')
           ? '/backend-api/checkout_pricing_config/configs/{country_code}'
           : path.split('?')[0],
-      ...(c.session?.accessToken && path.split('?')[0] !== '/api/auth/session'
+      ...(c.session?.accessToken && !this.cookieOnlyAuth && path.split('?')[0] !== '/api/auth/session'
         ? { authorization: 'Bearer ' + c.session.accessToken }
         : {}),
       ...(c.accountId ? { 'chatgpt-account-id': c.accountId } : {}),
