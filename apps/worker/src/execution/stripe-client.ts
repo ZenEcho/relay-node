@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 
 const CHAT = 'https://chatgpt.com';
@@ -100,4 +101,17 @@ function browserTimezoneOffset(timeZone: string, now: number): number {
   } catch {
     return 0;
   }
+}
+
+/**
+ * Deterministic idempotency key for a Stripe write. A replay of the same
+ * execution (node restart, lease hand-off, console re-dispatch of the same run)
+ * sends the same inputs and therefore the same key, so Stripe returns the first
+ * result instead of charging again. A genuinely different attempt (new card,
+ * new confirmation token, new intent) differs in the inputs and gets its own
+ * key — that is what keeps a card replacement possible.
+ */
+export function idempotencyKey(...parts: Array<string | number | undefined>): string {
+  const material = parts.map((part) => String(part ?? '')).join('|');
+  return 'relay-' + createHash('sha256').update(material).digest('hex').slice(0, 32);
 }

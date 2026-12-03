@@ -23,7 +23,12 @@ export type ExecutionServices = {
     name: string, path: string, body?: Record<string, any>, extraHeaders?: Record<string, string>,
     observe?: (exchange: { request: HttpInput; status?: number; headers?: Record<string, string[]>; body?: string; data?: any; partial?: boolean; networkFailure?: boolean }) => void,
   ) => Promise<any>;
-  stripe(name: string, path: string, body?: Record<string, any>): Promise<any>;
+  stripe(
+    name: string,
+    path: string,
+    body?: Record<string, any>,
+    options?: { idempotencyKey?: string },
+  ): Promise<any>;
   requireSentinel(flow: SentinelFlow): Promise<void>;
   acknowledgeVerification(): Promise<void>;
   handleIntent(): Promise<void>;

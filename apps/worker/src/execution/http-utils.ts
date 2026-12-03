@@ -1,4 +1,11 @@
 export class UpstreamError extends Error {
+  /**
+   * Set when the upstream stated whether the same request may be replayed
+   * (Stripe: `Stripe-Should-Retry`). `false` is authoritative: repeating a
+   * request the API already refused cannot succeed, so the order must not be
+   * retried automatically.
+   */
+  retryable?: boolean;
   constructor(
     message: string,
     readonly status: number,
@@ -7,6 +14,7 @@ export class UpstreamError extends Error {
     super(message);
   }
 }
+
 export const form = (values: Record<string, any>) =>
   new URLSearchParams(
     Object.fromEntries(

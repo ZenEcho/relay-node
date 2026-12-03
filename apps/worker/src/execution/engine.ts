@@ -34,6 +34,7 @@ import { paymentPlan } from '../../../../packages/rules/src/plans.js';
 import { billingPostalCodeOptional } from '../../../../packages/rules/src/billing.js';
 import { issueStripeDevice } from './stripe-device.js';
 import {
+  idempotencyKey,
   pageDwellMs,
   paymentElementAttribution,
   paymentUserAgent,
@@ -347,9 +348,9 @@ export class ProtocolEngine {
           },
           output.status,
         );
-        const retryHeader = Object.entries(output.headers).find(
-          ([key]) => key.toLowerCase() === 'retry-after',
-        )?.[1]?.[0];
+        const header = (name: string) =>
+          Object.entries(output.headers).find(([key]) => key.toLowerCase() === name)?.[1]?.[0];
+        const retryHeader = header('retry-after');
         const delay = retryAfterMs(retryHeader);
         if (!egressProbe && output.status >= 400 && delay) {
           this.context.retryAfterByOrigin ||= {};
@@ -363,7 +364,14 @@ export class ProtocolEngine {
           const message = egressProbe
             ? name
             : output.data?.error?.message || output.data?.detail || output.data?.message || name;
-          throw new UpstreamError(`HTTP ${output.status}：${message}`, output.status, output.data);
+          const failure = new UpstreamError(`HTTP ${output.status}：${message}`, output.status, output.data);
+          // Stripe states whether the identical request may be replayed. Treat
+          // an explicit false as final (a retry would spend another card), and
+          // an explicit true as permission to let the console schedule one.
+          const replay = header('stripe-should-retry');
+          if (replay === 'false') failure.retryable = false;
+          else if (replay === 'true') failure.retryable = true;
+          throw failure;
         }
         return output;
       },
@@ -489,7 +497,12 @@ export class ProtocolEngine {
       throw new Error('返回的支付链接与官方结账模式 ' + adopted.mode + ' 不匹配');
     return { id, result, mode: adopted.mode, official: adopted.official || attempted !== requested };
   }
-  private async stripe(name: string, path: string, body?: Record<string, any>) {
+  private async stripe(
+    name: string,
+    path: string,
+    body?: Record<string, any>,
+    options: { idempotencyKey?: string } = {},
+  ) {
     return (
       await this.request(name, {
         method: body === undefined ? 'GET' : 'POST',
@@ -497,6 +510,11 @@ export class ProtocolEngine {
         headers: {
           accept: 'application/json',
           ...(body === undefined ? {} : { 'content-type': 'application/x-www-form-urlencoded' }),
+          // Server-SDK convention, not something Stripe.js sends from a page.
+          // Kept because a replayed write (node restart, lease hand-off) must
+          // return the first result; the value is derived from the card and the
+          // token, so a genuine new attempt still gets its own key.
+          ...(options.idempotencyKey ? { 'Idempotency-Key': options.idempotencyKey } : {}),
           origin: 'https://js.stripe.com',
           referer: 'https://js.stripe.com/',
           'sec-fetch-site': 'same-site',
@@ -857,7 +875,17 @@ export class ProtocolEngine {
               fields[`client_attribution_metadata[${k}]`] = v;
               fields[`payment_method_data[client_attribution_metadata][${k}]`] = v;
             }
-            const token = await this.stripe('创建原卡确认令牌', '/v1/confirmation_tokens', fields);
+            // Same execution + same card ⇒ same key: a replay after a restart
+            // reuses Stripe's first token instead of minting a second one. A
+            // different card produces a different key on purpose.
+            const token = await this.stripe('创建原卡确认令牌', '/v1/confirmation_tokens', fields, {
+              idempotencyKey: idempotencyKey(
+                this.assignment.run.id,
+                this.context.checkout!.id,
+                lastFour,
+                month + '/' + year,
+              ),
+            });
             if (!/^ctoken_[a-zA-Z0-9]+$/.test(token?.id || '')) throw new Error('未取得 confirmation token');
             const preview = token.payment_method_preview;
             if (preview && (preview.type !== 'card' || preview.card?.last4 !== lastFour))
@@ -1224,6 +1252,16 @@ export class ProtocolEngine {
         _stripe_version: STRIPE_VERSION,
         'client_attribution_metadata[client_session_id]': this.context.clientSessionId,
         'client_attribution_metadata[merchant_integration_source]': 'elements',
+      },
+      {
+        // The token identifies the card this confirm is for: re-sending after a
+        // node restart returns the original PaymentIntent, while a replacement
+        // card (new token) still gets its own attempt.
+        idempotencyKey: idempotencyKey(
+          this.assignment.run.id,
+          originalIntent.id,
+          this.context.confirmationToken,
+        ),
       },
     );
     if (

@@ -5,6 +5,7 @@ import { DemoTransport } from '../../apps/worker/src/testing/demo-transport.js';
 import type { HttpInput, HttpOutput, TransportRequestOptions } from '../../apps/worker/src/transport/native.js';
 import type { Assignment, Control } from '../../apps/worker/src/runtime/controller.js';
 import { createEnvironment } from '../../packages/runtime/src/environment.js';
+import { idempotencyKey } from '../../apps/worker/src/execution/stripe-client.js';
 import type { SentinelAuthorizer } from '../../packages/contracts/src/sentinel.js';
 import type { ExecutionServices } from '../../apps/worker/src/execution/services.js';
 import type { RuntimeContext } from '../../packages/contracts/src/execution.js';
@@ -1555,6 +1556,64 @@ for (const status of [200, 402]) {
     assert.match(recovered.error, /insufficient funds/);
   });
 }
+
+test('Stripe-Should-Retry decides whether the console may retry the order', async () => {
+  const decline = (replay: string) => async (input: HttpInput): Promise<HttpOutput> => {
+    const url = new URL(input.url);
+    const lastError = { type: 'card_error', code: 'card_declined', decline_code: 'do_not_honor' };
+    const intent = {
+      id: url.pathname.split('/')[3],
+      client_secret: new URLSearchParams(input.body ?? url.search).get('client_secret'),
+      status: 'requires_payment_method',
+      last_payment_error: lastError,
+    };
+    const data = { error: { ...lastError, message: 'Your card was declined.', payment_intent: intent } };
+    return {
+      status: 402,
+      headers: { 'request-id': ['req_ShouldRetry1'], 'stripe-should-retry': [replay] },
+      data,
+      body: JSON.stringify(data),
+    };
+  };
+  const forbidden = await execute({ demo: false, authorizer: boundAuthorizer, intentResponse: decline('false') });
+  assert.equal(forbidden.finish.status, 'failed');
+  assert.equal(forbidden.finish.failureRetryable, false);
+
+  const permitted = await execute({ demo: false, authorizer: boundAuthorizer, intentResponse: decline('true') });
+  assert.equal(permitted.finish.failureRetryable, true);
+});
+
+test('Stripe writes carry deterministic idempotency keys that follow the card and the token', async () => {
+  const first = await execute({ demo: false, authorizer: boundAuthorizer });
+  assert.equal(first.finish.status, 'completed', first.finish.error);
+  const tokenRequest = first.requests.find((request) => request.url.endsWith('/confirmation_tokens'))!;
+  const confirmRequest = first.requests.find((request) => /\/payment_intents\/[^/]+\/confirm$/.test(request.url))!;
+  const tokenKey = tokenRequest.headers!['Idempotency-Key'];
+  const confirmKey = confirmRequest.headers!['Idempotency-Key'];
+  assert.match(tokenKey || '', /^relay-[a-f0-9]{32}$/);
+  assert.match(confirmKey || '', /^relay-[a-f0-9]{32}$/);
+  assert.notEqual(tokenKey, confirmKey);
+
+  // Same execution, same card, same intent ⇒ the same key, so a replay after a
+  // node restart returns Stripe's first result instead of charging again.
+  assert.equal(
+    idempotencyKey('run-1', 'oaics_1', '4444', '12/2030'),
+    idempotencyKey('run-1', 'oaics_1', '4444', '12/2030'),
+  );
+  assert.notEqual(
+    idempotencyKey('run-1', 'oaics_1', '4444', '12/2030'),
+    idempotencyKey('run-2', 'oaics_1', '4444', '12/2030'),
+  );
+
+  // A different card is a different charge attempt, so its key must differ.
+  const otherCard = await execute({
+    demo: false,
+    authorizer: boundAuthorizer,
+    card: { number: '5555555555554444', expiry: '11/29', cvc: '321', lastFour: '4444' },
+  });
+  const otherToken = otherCard.requests.find((request) => request.url.endsWith('/confirmation_tokens'))!;
+  assert.notEqual(otherToken.headers!['Idempotency-Key'], tokenKey);
+});
 
 test('cancelling a production token API request discards its late result and never authorizes payment', async () => {
   let complete!: (value: HttpOutput) => void;

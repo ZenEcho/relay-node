@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { UpstreamError, form } from './http-utils.js';
+import { idempotencyKey } from './stripe-client.js';
 import type { ExecutionServices } from './services.js';
 import { paymentIntentFromResponse } from './intent-binding.js';
 
@@ -26,6 +27,31 @@ const PAID_STATES = [
   'requires_capture',
 ];
 const FAILED_STATES = ['failed', 'expired', 'canceled', 'cancelled'];
+// A hosted checkout page only moves forward while it is open and unpaid. Any
+// other state (expired, complete-but-unpaid, an unfamiliar value) means waiting
+// longer cannot change the answer.
+const WAITABLE_PAGE = { status: ['open', 'incomplete'], paymentStatus: ['unpaid', 'requires_action'] };
+// Payments that may still settle: polling stops once none of these is reported.
+const WAITABLE_POLL_STATES = [
+  'processing',
+  'open',
+  'unpaid',
+  'requires_action',
+  'requires_confirmation',
+  'requires_capture',
+  'submitted',
+  'pending',
+  'incomplete',
+];
+
+export function pageIsWaitable(page: any): boolean {
+  const status = String(page?.status || '').toLowerCase();
+  const payment = String(page?.payment_status || '').toLowerCase();
+  if (!status && !payment) return true;
+  if (FAILED_STATES.includes(status)) return false;
+  if (!WAITABLE_PAGE.status.includes(status)) return false;
+  return !payment || WAITABLE_PAGE.paymentStatus.includes(payment);
+}
 
 // Hosted URLs carry Stripe's public client configuration (base64, XOR 5).
 export function hostedPublishableKey(value: unknown, checkoutId: string): string | undefined {
@@ -230,6 +256,10 @@ export async function submitHostedCheckout(services: ExecutionServices) {
       'client_attribution_metadata[merchant_integration_source]': 'checkout',
       'client_attribution_metadata[merchant_integration_version]': 'custom',
     },
+    {
+      // Replaying the same submission must not create a second payment attempt.
+      idempotencyKey: idempotencyKey(services.assignment.run.id, checkout.id, c.confirmationToken),
+    },
   );
   c.paymentPage = bindPage(services, data);
   c.hostedAmount = summaryAmount(c.paymentPage) ?? c.hostedAmount;
@@ -264,7 +294,10 @@ export async function reconcileHostedCheckout(services: ExecutionServices) {
   // open/unpaid；先按页面轮询，再向 /poll 要终态。
   for (let round = 0; round < PAGE_ROUNDS; round++) {
     if (round > 0) await sleep(PAGE_INTERVAL_MS, services.signal);
-    if (await acceptHostedPage(services, await readHostedPage(services))) return;
+    const page = await readHostedPage(services);
+    if (await acceptHostedPage(services, page)) return;
+    // Polling a page that can no longer change only burns the order's time.
+    if (!pageIsWaitable(page)) break;
   }
   const completion = await pollHostedCompletion(services);
   if (completion === 'paid') {
@@ -308,6 +341,25 @@ async function acceptHostedPage(services: ExecutionServices, page: any) {
   return false;
 }
 
+/**
+ * One /poll snapshot decides what the loop does next: settle, stop (nothing
+ * reported can still change), or wait again. Pure so the state table is testable
+ * without a network round trip.
+ */
+export function hostedPollOutcome(
+  states: string[],
+):
+  | { outcome: 'paid' }
+  | { outcome: 'failed'; state: string }
+  | { outcome: 'wait' }
+  | { outcome: 'stop' } {
+  if (states.some((value) => PAID_STATES.includes(value))) return { outcome: 'paid' };
+  const failed = states.find((value) => [...FAILED_STATES, 'requires_payment_method'].includes(value));
+  if (failed) return { outcome: 'failed', state: failed };
+  if (!states.some((value) => WAITABLE_POLL_STATES.includes(value))) return { outcome: 'stop' };
+  return { outcome: 'wait' };
+}
+
 /** Stripe 的完成轮询：paid 或明确的失败终态，其余返回 undefined 留给后台。 */
 async function pollHostedCompletion(services: ExecutionServices) {
   const c = services.context;
@@ -320,9 +372,20 @@ async function pollHostedCompletion(services: ExecutionServices) {
     const states = [data.payment_object_status, data.state, data.status, data.payment_status]
       .map((value) => String(value || '').toLowerCase())
       .filter(Boolean);
-    if (states.some((value) => PAID_STATES.includes(value))) return 'paid';
-    const failed = states.find((value) => [...FAILED_STATES, 'requires_payment_method'].includes(value));
-    if (failed) return failed;
+    const decision = hostedPollOutcome(states);
+    if (decision.outcome === 'paid') return 'paid';
+    if (decision.outcome === 'failed') return decision.state;
+    if (decision.outcome === 'stop') {
+      // Nothing reported can still settle; waiting out the remaining rounds
+      // only delays the hand-off to read-only reconciliation.
+      await services.log({
+        name: 'Hosted 结账终态不可等待',
+        status: 'pending',
+        category: 'event',
+        response: { states },
+      });
+      return;
+    }
   }
   return;
 }
