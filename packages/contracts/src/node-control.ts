@@ -44,6 +44,7 @@ export type WorkerMetadata = {
   arch: string;
   transportReady: boolean;
   paymentRuntime: 'on_demand' | 'unavailable';
+  standaloneCredits?: boolean;
   inFlightCount: number;
   runtimeState: string;
 };

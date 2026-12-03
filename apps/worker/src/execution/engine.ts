@@ -1,5 +1,7 @@
 import {
   hostedPublishableKey,
+  assertHostedCreditQuote,
+  readHostedPage,
   referenceHostedKey,
   prepareHostedCheckout,
   submitHostedCheckout,
@@ -31,7 +33,16 @@ import type { Assignment, Control } from '../runtime/controller.js';
 import { NativeTransportError, type Transport, type HttpInput } from '../transport/native.js';
 import { loadCredential } from './credentials.js';
 import { isExpiredAccessToken, refreshExpiredAccessToken } from './session-refresh.js';
-import { paymentPlan } from '../../../../packages/rules/src/plans.js';
+import { creditQuantity, isCreditPaymentPlan, paymentPlan } from '../../../../packages/rules/src/plans.js';
+import {
+  assertCreditCheckout,
+  assertCreditIntentQuote,
+  bindCreditAccount,
+  creditCheckoutCurrency,
+  creditConfirmationFields,
+  creditReturnUrl,
+  recordCreditDecline,
+} from './credit-checkout.js';
 import { billingPostalCodeOptional } from '../../../../packages/rules/src/billing.js';
 import { issueStripeDevice } from './stripe-device.js';
 import {
@@ -42,7 +53,7 @@ import {
   stripeDeviceIds,
 } from './stripe-client.js';
 import { authorizeSentinel, consumeSentinel, type SentinelGrant } from './sentinel.js';
-import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
+import type { Billing, RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 import type { StripeTokenProvider } from '../../../../packages/contracts/src/stripe.js';
 import {
   executionOperation,
@@ -450,9 +461,33 @@ export class ProtocolEngine {
       }, grant)
     ).data;
   }
-  private async createCheckout(requested: CheckoutMode, currency: string, planName: string) {
-    const body = (mode: CheckoutMode) => ({
-      plan_name: planName,
+  private async subscriptionCheckoutCurrency() {
+    const explicit = this.assignment.run.order.cdkPaymentCurrency;
+    const currency =
+      explicit && explicit !== '-'
+        ? explicit.toUpperCase()
+        : (await this.chat(
+            '读取地区币种',
+            '/backend-api/checkout_pricing_config/configs/' + this.context.environment.country,
+          ))?.currency_config?.symbol_code;
+    if (!currency) throw new Error('报价接口未返回地区币种');
+    if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency))
+      throw new Error('结账币种必须为三位大写货币代码');
+    return currency;
+  }
+  private async createCheckout(requested: CheckoutMode, currency: string | undefined, quantity?: number) {
+    const body = (mode: CheckoutMode) => quantity !== undefined ? {
+      entry_point: 'codex_credit_purchase_modal',
+      credit_purchase_data: {
+        quantity,
+        unit: 'credit',
+        account_id: this.context.accountId,
+        discount_offer_id: 'credit-volume-v1',
+      },
+      cancel_url: CHAT + '/#settings/Usage',
+      checkout_ui_mode: mode,
+    } : {
+      plan_name: paymentPlan(this.assignment.run.workflow.plan).planName,
       billing_details: { country: this.context.environment.country, currency },
       ...(mode === 'hosted'
         ? { checkout_ui_mode: 'hosted', cancel_url: CHAT + '/#pricing' }
@@ -461,14 +496,14 @@ export class ProtocolEngine {
             checkout_ui_mode: 'custom',
             processor_entity: 'openai_llc',
           }),
-    });
+    };
     let result: any;
     let attempted: CheckoutMode = requested;
     try {
       result = await this.chat('创建支付链接', '/backend-api/payments/checkout', body(requested));
     } catch (error) {
       // 官方只允许另一种模式时，换一次再试；其它失败保持原样抛出。
-      if (!isCheckoutModeRejection(error)) throw error;
+      if (quantity !== undefined || !isCheckoutModeRejection(error)) throw error;
       attempted = requested === 'custom' ? 'hosted' : 'custom';
       await this.log({
         name: '支付链接模式互备 · ' + attempted,
@@ -496,7 +531,99 @@ export class ProtocolEngine {
     const id = candidates.find((value) => value.startsWith(prefix));
     if (!id || !/^(oaics_|cs_(?:live_|test_))[a-zA-Z0-9_]+$/.test(id))
       throw new Error('返回的支付链接与官方结账模式 ' + adopted.mode + ' 不匹配');
-    return { id, result, mode: adopted.mode, official: adopted.official || attempted !== requested };
+    let creditCurrency: string | undefined;
+    if (quantity !== undefined) {
+      const binding = { checkoutId: id, accountId: this.context.accountId, quantity, processorEntity: result.processor_entity };
+      assertCreditCheckout(result, binding);
+      if (
+        adopted.mode !== requested || (result.checkout_ui_mode != null && result.checkout_ui_mode !== requested) ||
+        !/^[a-zA-Z0-9_-]+$/.test(result.processor_entity || '') ||
+        candidates.some((candidate) => candidate !== id)
+      )
+        throw terminal('额度结账缺少原支付处理方，或返回的会话及模式与请求不匹配');
+      creditCurrency = creditCheckoutCurrency(result);
+      const nested = result.checkout_session || result.checkoutSession;
+      if (nested) {
+        assertCreditCheckout(nested, binding);
+        const nestedCurrency = creditCheckoutCurrency(nested);
+        if (creditCurrency && nestedCurrency && nestedCurrency !== creditCurrency)
+          throw terminal('原额度结账返回的币种冲突或无效');
+        creditCurrency ||= nestedCurrency;
+      }
+    }
+    return { id, result, mode: adopted.mode, official: adopted.official || attempted !== requested, creditCurrency };
+  }
+  private async readCreditCheckoutCurrency(quantity: number) {
+    const { id: checkoutId, processor_entity: processorEntity, url } = this.context.checkout!;
+    const original = await this.chat(
+      '读取原额度结账币种',
+      '/backend-api/payments/checkout/' + encodeURIComponent(processorEntity) + '/' + encodeURIComponent(checkoutId),
+    );
+    const snapshot = original.checkout_session || original.checkoutSession || original;
+    assertCreditCheckout(snapshot, { checkoutId, processorEntity, accountId: this.context.accountId, quantity });
+    if ((snapshot.checkout_session_id ?? snapshot.id ?? snapshot.checkout_state?.id) !== checkoutId)
+      throw terminal('无法核对原额度结账会话');
+    const currency = creditCheckoutCurrency(snapshot);
+    if (currency) return currency;
+    if (this.context.checkoutMode === 'hosted') {
+      bindStripeCheckoutConfiguration(this.context, snapshot, hostedPublishableKey(url, checkoutId) || referenceHostedKey);
+      const page = await readHostedPage(this.services);
+      if ((page.checkout_session_id ?? page.session_id ?? page.id) !== checkoutId)
+        throw terminal('无法核对原 Hosted 额度结账会话');
+      const hostedCurrency = creditCheckoutCurrency(page);
+      if (hostedCurrency) return hostedCurrency;
+    }
+  }
+  private async readTaxes(billing: Billing, quantity?: number) {
+    const checkout = this.context.checkout!;
+    await this.requireSentinel('chatgpt_checkout');
+    const taxes = await this.chat('更新原结账税费', '/backend-api/payments/checkout/taxes', {
+      checkout_session_id: checkout.id,
+      checkout_email: this.context.billingEmailBinding?.email || undefined,
+      billing_country: billing.country,
+      billing_name: billing.name,
+      ...(this.context.currency ? { currency: this.context.currency.toLowerCase() } : {}),
+      processor_entity: checkout.processor_entity,
+      billing_address: {
+        line1: billing.line1,
+        line2: billing.line2 || '',
+        city: billing.city,
+        state: billing.state,
+        postal_code: billing.postalCode,
+        country: billing.country,
+      },
+    });
+    const snapshot = taxes.checkout_session || taxes.checkoutSession;
+    if (!snapshot) throw new Error('计税响应缺少原结账快照');
+    snapshot.amount_total ??= taxes.snapshot?.amount_total;
+    snapshot.currency ??= taxes.snapshot?.currency;
+    if (snapshot.id && snapshot.id !== checkout.id) throw new Error('计税响应属于其他结账');
+    if (snapshot.processor_entity && snapshot.processor_entity !== checkout.processor_entity)
+      throw new Error('计税响应处理方不匹配');
+    if (quantity !== undefined) await this.bindCreditQuote(snapshot, quantity);
+    return { snapshot, confirmReturnUrl: taxes.confirm_return_url };
+  }
+  private async bindCreditQuote(snapshot: Record<string, any>, quantity: number) {
+    const checkout = this.context.checkout!;
+    const { id: checkoutId, processor_entity: processorEntity } = checkout;
+    assertCreditCheckout(snapshot, { checkoutId, processorEntity, accountId: this.context.accountId, quantity });
+    const state = snapshot.checkout_state;
+    const amount = state?.total?.total?.minorUnitsAmount ?? snapshot.amount_total;
+    if (
+      (snapshot.checkout_session_id ?? snapshot.id ?? state?.id) !== checkoutId ||
+      !Number.isSafeInteger(amount) || amount <= 0 ||
+      (snapshot.amount_total != null && snapshot.amount_total !== amount) ||
+      (snapshot.status != null && !['open', 'incomplete'].includes(snapshot.status)) ||
+      (snapshot.payment_status != null && snapshot.payment_status !== 'unpaid')
+    )
+      throw terminal('原额度结账的金额、币种或会话无法核验');
+    const currency = creditCheckoutCurrency(snapshot) ?? await this.readCreditCheckoutCurrency(quantity);
+    if (!currency || (checkout.currency && currency !== checkout.currency))
+      throw terminal('原额度结账币种缺失或已变化');
+    checkout.currency = this.context.currency = currency;
+    snapshot.id = checkoutId;
+    snapshot.amount_total = amount;
+    snapshot.currency = currency.toLowerCase();
   }
   private async stripe(
     name: string,
@@ -537,6 +664,8 @@ export class ProtocolEngine {
     this.control.signal?.addEventListener('abort', abort, { once: true });
     try {
       throwIfExecutionAborted(this.control.signal);
+      const workflow = this.assignment.run.workflow;
+      const quantity = creditQuantity(workflow.plan, workflow.creditQuantity);
       // A checkpoint may have been produced by another execution or node.
       delete this.context.exitProbe;
       await trace(
@@ -574,38 +703,29 @@ export class ProtocolEngine {
       if (this.context.checkoutResume) {
         this.setStage('card_replacement');
         await sampleExecutionEgress(this.services);
+        if (quantity !== undefined) bindCreditAccount(this.context, this.assignment.demo);
         if (!(await this.verifyResumedCheckout())) return;
       } else cancelRenewal = await preflightExecution(this.services);
       if (!this.assignment.paymentEnabled && !this.assignment.demo)
         throw new Error('真实付款未启用：请检查服务端 COMMIT_PAYMENTS 配置');
       const billing = this.assignment.billing;
+      const billingCountry = this.context.billingAddress
+        ? workflow.billingCountry || 'US'
+        : quantity === undefined ? this.context.environment.country : undefined;
       if (
         !billing ||
         !billing.name ||
         !billing.line1 ||
         !billing.city ||
         (!billing.postalCode && !billingPostalCodeOptional(billing.country)) ||
-        (this.context.billingAddress
-          ? billing.country !== (this.assignment.run.workflow.billingCountry || 'US') ||
-            (billing.country === 'US' && !billing.state)
-          : billing.country !== this.context.environment.country)
+        (billingCountry !== undefined && billing.country !== billingCountry) ||
+        (quantity !== undefined && !/^[A-Z]{2}$/.test(billing.country)) ||
+        ((this.context.billingAddress || quantity !== undefined) && billing.country === 'US' && !billing.state)
       )
         throw new Error('请配置完整的默认账单地址，或等待预备地址就绪');
       if (!this.context.checkout) {
         this.setStage('checkout');
-        const { planName } = paymentPlan(this.assignment.run.workflow.plan);
-        const explicitCurrency = this.assignment.run.order.cdkPaymentCurrency;
-        const currency =
-          explicitCurrency && explicitCurrency !== '-'
-            ? explicitCurrency.toUpperCase()
-            : (await this.chat(
-                '读取地区币种',
-                '/backend-api/checkout_pricing_config/configs/' + this.context.environment.country,
-              ))?.currency_config?.symbol_code;
-        if (!currency) throw new Error('报价接口未返回地区币种');
-        if (typeof currency !== 'string' || !/^[A-Z]{3}$/.test(currency))
-          throw new Error('结账币种必须为三位大写货币代码');
-        this.context.currency = currency;
+        if (quantity === undefined) this.context.currency = await this.subscriptionCheckoutCurrency();
         if (cancelRenewal) {
           this.setStage('subscription_check');
           await cancelSubscriptionRenewal(this.services.chat, this.context.accountId, { requireKnownState: true });
@@ -620,7 +740,7 @@ export class ProtocolEngine {
         // checkout_ui_mode（或会话前缀）才是本单真实模式。
         const requested: CheckoutMode =
           this.assignment.run.workflow.checkoutMode === 'hosted' ? 'hosted' : 'custom';
-        const created = await this.createCheckout(requested, currency, planName);
+        const created = await this.createCheckout(requested, this.context.currency, quantity);
         if (
           modeFallbackBlocked(created.mode, this.assignment.run.workflow.checkoutModeFallbackFrom)
         )
@@ -635,6 +755,7 @@ export class ProtocolEngine {
         this.context.checkout = {
           id: created.id,
           processor_entity: created.result.processor_entity || 'openai_llc',
+          ...(quantity !== undefined ? { creditQuantity: quantity, currency: created.creditCurrency } : {}),
           ...(created.mode === 'hosted'
             ? {
                 url:
@@ -650,6 +771,8 @@ export class ProtocolEngine {
         this.context.customerSessionClientSecret ||= created.result.customer_session_client_secret;
         bindStripeCheckoutConfiguration(this.context, created.result);
       }
+      if (quantity !== undefined && this.context.checkout.creditQuantity !== quantity)
+        throw terminal('原结账的充值额度与订单不一致');
       this.context.checkoutMode ||= this.context.checkout!.id.startsWith('cs_') ? 'hosted' : 'custom';
       if (!this.context.checkoutTypeLogged) {
         await this.log({
@@ -669,42 +792,21 @@ export class ProtocolEngine {
         await this.checkpoint('checkout_created');
       }
       const taxesNeeded = !this.context.snapshot;
-      if (taxesNeeded) {
-        await this.requireSentinel('chatgpt_checkout');
-        const taxes = await this.chat('更新原结账税费', '/backend-api/payments/checkout/taxes', {
-          checkout_session_id: this.context.checkout!.id,
-          checkout_email: this.context.billingEmailBinding?.email || undefined,
-          // 计税按卡片的账单地址走。Stripe 在提交付款时会用支付方式的账单地址重算
-          // 订阅发票，建单地区只影响建单时的预估；两边不一致就会在 approve 后以
-          // checkout_upcoming_invoice_mismatch 拒绝（见 2026-11-26 订单日志）。
-          billing_country: billing.country,
-          billing_name: billing.name,
-          currency: this.context.currency.toLowerCase(),
-          processor_entity: this.context.checkout!.processor_entity,
-          billing_address: {
-            line1: billing.line1,
-            line2: billing.line2 || '',
-            city: billing.city,
-            state: billing.state,
-            postal_code: billing.postalCode,
-            country: billing.country,
-          },
-        });
-        this.context.snapshot = taxes.checkout_session || taxes.checkoutSession;
-        if (!this.context.snapshot) throw new Error('计税响应缺少原结账快照');
-        this.context.confirmReturnUrl =
-          this.context.snapshot.confirm_return_url || taxes.confirm_return_url || this.context.confirmReturnUrl;
-        this.context.customerSessionClientSecret ||= this.context.snapshot.customer_session_client_secret;
-        this.context.snapshot.amount_total ??= taxes.snapshot?.amount_total;
-        this.context.snapshot.currency ??= taxes.snapshot?.currency;
-        if (this.context.snapshot.id && this.context.snapshot.id !== this.context.checkout!.id)
-          throw new Error('计税响应属于其他结账');
-        if (
-          this.context.snapshot.processor_entity &&
-          this.context.snapshot.processor_entity !== this.context.checkout!.processor_entity
-        )
-          throw new Error('计税响应处理方不匹配');
+      if (quantity !== undefined) {
+        if (!taxesNeeded && !this.context.checkout.currency) {
+          this.context.checkout.currency = await this.readCreditCheckoutCurrency(quantity);
+          if (!this.context.checkout.currency) throw terminal('商户未返回原额度结账币种');
+        }
+        this.context.currency = this.context.checkout.currency;
       }
+      if (taxesNeeded) {
+        const taxes = await this.readTaxes(billing, quantity);
+        this.context.snapshot = taxes.snapshot;
+        this.context.confirmReturnUrl =
+          this.context.snapshot.confirm_return_url || taxes.confirmReturnUrl || this.context.confirmReturnUrl;
+        this.context.customerSessionClientSecret ||= this.context.snapshot.customer_session_client_secret;
+      }
+      if (quantity !== undefined && !taxesNeeded) await this.bindCreditQuote(this.context.snapshot, quantity);
       const hosted = this.context.checkoutMode === 'hosted';
       bindStripeCheckoutConfiguration(
         this.context,
@@ -747,6 +849,7 @@ export class ProtocolEngine {
       // 零元由官方优惠决定（hosted 建单会自动套 plus-1-month-free，custom 不会）。
       // 金额是多少就按多少走，节点不再拦 0 元单。
       if (hosted) await prepareHostedCheckout(this.services);
+      if (quantity !== undefined) await this.checkpoint('credit_quote_ready');
       if (!this.context.elements && !this.stripeTokenProvider) {
         this.context.clientSessionId ||= randomUUID();
         this.context.elements = await this.stripe(
@@ -758,8 +861,8 @@ export class ProtocolEngine {
                 this.context.customerSessionClientSecret ||
                 this.context.snapshot.customer_session_client_secret,
               type: 'deferred_intent',
-              'deferred_intent[mode]': 'subscription',
-              'deferred_intent[amount]': this.context.snapshot.amount_total,
+              'deferred_intent[mode]': quantity === undefined ? 'subscription' : 'payment',
+              'deferred_intent[amount]': quantity !== undefined && hosted ? this.context.hostedAmount : this.context.snapshot.amount_total,
               'deferred_intent[currency]':
                 this.context.snapshot.currency || this.context.currency.toLowerCase(),
               'deferred_intent[payment_method_types][0]': 'card',
@@ -802,13 +905,16 @@ export class ProtocolEngine {
                   customerSessionClientSecret:
                     this.context.customerSessionClientSecret ||
                     this.context.snapshot.customer_session_client_secret,
-                  amountMinor: this.context.snapshot.amount_total,
+                  amountMinor: quantity !== undefined && hosted ? this.context.hostedAmount! : this.context.snapshot.amount_total,
                   currency: this.context.currency,
+                  ...(quantity !== undefined ? { mode: 'payment' as const } : {}),
                   billing: {
                     ...billing,
                     email: this.context.billingEmailBinding?.email,
                   },
-                  returnUrl: this.context.confirmReturnUrl || this.context.snapshot.return_url || CHAT + '/',
+                  returnUrl: quantity !== undefined
+                    ? creditReturnUrl(this.context.checkout!)
+                    : this.context.confirmReturnUrl || this.context.snapshot.return_url || CHAT + '/',
                   cardLastFour: lastFour,
                 },
                 card,
@@ -866,10 +972,10 @@ export class ProtocolEngine {
               'payment_method_data[time_on_page]': pageDwellMs(this.context),
               'payment_method_data[referrer]': CHAT,
               'client_context[currency]': this.context.snapshot.currency,
-              'client_context[mode]': this.context.snapshot.mode || 'subscription',
+              'client_context[mode]': quantity === undefined ? this.context.snapshot.mode || 'subscription' : 'payment',
               'client_context[payment_method_types][0]': 'card',
               'client_context[customer]': this.context.snapshot.customer,
-              setup_future_usage: 'off_session',
+              ...(quantity === undefined ? { setup_future_usage: 'off_session' } : {}),
               set_as_default_payment_method: 'false',
             };
             // Link is advertised only when the original Elements response enables it.
@@ -909,8 +1015,17 @@ export class ProtocolEngine {
         await this.checkpoint('confirmation_token_ready');
       }
       if (this.context.checkoutMode === 'hosted') {
+        if (quantity !== undefined && assertHostedCreditQuote(this.services, await readHostedPage(this.services)) !== this.context.hostedAmount)
+          throw terminal('额度结账应付金额已变化，停止提交付款');
         await submitHostedCheckout(this.services);
         return;
+      }
+      let creditFields = {};
+      if (quantity !== undefined) {
+        const { snapshot } = await this.readTaxes(billing, quantity);
+        if (snapshot.amount_total !== this.context.snapshot.amount_total)
+          throw terminal('额度结账应付金额已变化，停止提交付款');
+        creditFields = creditConfirmationFields(snapshot);
       }
       if (this.context.checkoutResume?.intentId) {
         await this.confirmOriginalIntent();
@@ -926,7 +1041,8 @@ export class ProtocolEngine {
           checkout_session_id: this.context.checkout!.id,
           confirm_token: this.context.confirmationToken,
           selected_payment_method_type: 'card',
-        });
+          ...creditFields,
+        }, quantity !== undefined ? { 'OpenAI-Checkout-Tax-ID-Recovery': 'v1' } : undefined);
       } catch (error) {
         // Only this explicit merchant refusal is terminal. Generic 403s, lost
         // responses and any evidence of an Intent still require reconciliation.
@@ -940,6 +1056,7 @@ export class ProtocolEngine {
           !error.data.error?.payment_intent &&
           Object.keys(this.assignment.run.dispatches).every((action) => action === 'merchant_confirm')
         ) {
+          if (quantity !== undefined) recordCreditDecline(this.services);
           this.context.merchantConfirmation = {
             status: 'checkout_region_unavailable',
           };
@@ -964,7 +1081,7 @@ export class ProtocolEngine {
         }
       }
       // A known refusal can be resolved through read-only original-payment checks.
-      if (confirm.status === 'subscription_limit' && !confirm.client_secret && !confirm.payment_intent) {
+      if (quantity === undefined && confirm.status === 'subscription_limit' && !confirm.client_secret && !confirm.payment_intent) {
         // Match the observed PH chain: verify the original checkout and
         // account before releasing the card or allowing another attempt.
         await this.reconcile();
@@ -1008,6 +1125,7 @@ export class ProtocolEngine {
         return;
       }
       this.context.intent = {
+        ...observedIntent,
         id: clientSecret.split('_secret_')[0],
         client_secret: clientSecret,
       };
@@ -1071,6 +1189,8 @@ export class ProtocolEngine {
         try {
           if (this.assignment.run.paymentSubmitted && error instanceof UpstreamError)
             intent = paymentIntentFromResponse(error.data, this.context.intent);
+          if (intent && isCreditPaymentPlan(this.assignment.run.workflow.plan))
+            assertCreditIntentQuote(this.context, intent);
           if (intent) this.context.intent = intent;
           if (intent?.status === 'requires_action' && intent.client_secret && this.context.key) {
             await this.checkpoint('verification_intent_recovered');
@@ -1084,7 +1204,10 @@ export class ProtocolEngine {
         const declined =
           intent?.status === 'requires_payment_method' &&
           Boolean(intent.last_payment_error || (error instanceof UpstreamError && error.status === 402));
-        if (declined) this.context.intent = intent;
+        if (declined) {
+          this.context.intent = intent;
+          recordCreditDecline(this.services, intent.id);
+        }
         await this.command('finish', {
           // 付款已提交但 Stripe 明确拒绝这次提交（未创建 PaymentIntent）时直接失败，
           // 不要挂在待确认上等一个不会出现的付款；其它提交后的错误仍按结果未知处理。
@@ -1094,7 +1217,7 @@ export class ProtocolEngine {
             (error as any).paymentRejected !== true
               ? 'pending_confirmation'
               : 'failed',
-          paymentOutcome: declined ? 'failed' : undefined,
+          paymentOutcome: declined || this.context.creditPaymentDecline ? 'failed' : undefined,
           context: this.context,
           error: e.message,
           failureRetryable,
@@ -1179,11 +1302,12 @@ export class ProtocolEngine {
   }
   private async verifyResumedCheckout() {
     const resume = this.context.checkoutResume!;
+    const credits = isCreditPaymentPlan(this.assignment.run.workflow.plan);
     if (
       !this.context.checkout || resume.checkoutId !== this.context.checkout.id ||
       !this.context.proxyVerified || !this.context.accountId || !this.context.session?.accessToken ||
-      !this.context.billingEmailBinding || !this.context.originalSubscription ||
-      !originalSubscriptionAllowsCheckout(this.context) || !this.context.snapshot
+      !this.context.billingEmailBinding || !this.context.snapshot ||
+      (!credits && (!this.context.originalSubscription || !originalSubscriptionAllowsCheckout(this.context)))
     ) throw new Error('原结账继续执行所需的账号、环境或报价不完整');
     if (resume.intentId) {
       const original = this.context.intent;
@@ -1234,9 +1358,12 @@ export class ProtocolEngine {
     const clientSecret = originalIntent.client_secret;
     if (!/^pi_[a-zA-Z0-9]+_secret_[a-zA-Z0-9]+$/.test(clientSecret || ''))
       throw new Error('原 Intent 缺少有效的确认参数');
-    const returnUrl =
-      this.context.merchantConfirmation?.confirm_return_url || this.context.snapshot.confirm_return_url ||
-      this.context.confirmReturnUrl || this.context.snapshot.return_url || CHAT + '/';
+    const credits = isCreditPaymentPlan(this.assignment.run.workflow.plan);
+    if (credits) assertCreditIntentQuote(this.context, originalIntent);
+    const returnUrl = credits
+      ? creditReturnUrl(this.context.checkout!, this.context.merchantConfirmation?.confirm_return_url)
+      : this.context.merchantConfirmation?.confirm_return_url || this.context.snapshot.confirm_return_url ||
+        this.context.confirmReturnUrl || this.context.snapshot.return_url || CHAT + '/';
     if (new URL(returnUrl).origin !== CHAT) throw new Error('付款返回地址不属于原商户');
     this.setStage('intent_ready');
     await this.command('authorize', { action: 'stripe_confirm' });
@@ -1284,6 +1411,9 @@ export class ProtocolEngine {
   }
   private async success() {
     throwIfExecutionAborted(this.control.signal);
+    if (isCreditPaymentPlan(this.assignment.run.workflow.plan) &&
+        this.context.creditPaymentReceipt?.checkoutId !== this.context.checkout?.id)
+      throw new Error('额度付款缺少本单的确认回执');
     this.paid = true;
     await this.command('finish', { status: 'paid', context: this.context });
     await this.cleanup();

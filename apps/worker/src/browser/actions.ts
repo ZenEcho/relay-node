@@ -316,11 +316,11 @@ export async function prepareStripeTokenInPage(
       request.stripeAccount ? { stripeAccount: request.stripeAccount } : undefined,
     );
     const elements = stripe.elements({
-      mode: 'subscription',
+      mode: request.mode || 'subscription',
       amount: request.amountMinor,
       currency: request.currency.toLowerCase(),
       paymentMethodTypes: ['card'],
-      setupFutureUsage: 'off_session',
+      ...(request.mode === 'payment' ? {} : { setupFutureUsage: 'off_session' }),
       ...(request.customerSessionClientSecret
         ? { customerSessionClientSecret: request.customerSessionClientSecret }
         : {}),

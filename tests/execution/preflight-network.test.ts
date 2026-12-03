@@ -24,7 +24,7 @@ function fixture(verified = false) {
   };
   const services = {
     context,
-    assignment: { mode: 'execute' },
+    assignment: { mode: 'execute', run: { workflow: { plan: 'gpt_plus' } } },
     setStage: (stage: string) => { context.phase = stage; },
     checkpoint: async () => {},
     request: async () => {

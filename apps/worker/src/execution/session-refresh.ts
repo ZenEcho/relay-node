@@ -37,7 +37,11 @@ export function isExpiredAccessToken(error: unknown): boolean {
   );
 }
 
-export function tokenClaims(token: unknown): { iat?: number; exp?: number } {
+export function tokenClaims(token: unknown): {
+  iat?: number;
+  exp?: number;
+  'https://api.openai.com/auth'?: { chatgpt_account_id?: unknown };
+} {
   try {
     return JSON.parse(Buffer.from(String(token).split('.')[1], 'base64url').toString()) || {};
   } catch {

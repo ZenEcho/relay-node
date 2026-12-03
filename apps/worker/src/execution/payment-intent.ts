@@ -1,13 +1,26 @@
 import { createHash } from 'node:crypto';
 import { verificationSourceUrl } from './intent-binding.js';
 import type { ExecutionServices } from './services.js';
+import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
+import { assertCreditIntentQuote, recordCreditDecline } from './credit-checkout.js';
 export async function handlePaymentIntent(services: ExecutionServices) {
-  const intent = services.context.intent!;
+  const { context } = services;
+  const intent = context.intent!;
+  const credits = isCreditPaymentPlan(services.assignment.run.workflow.plan);
+  if (credits) assertCreditIntentQuote(context, intent);
   if (intent.status === 'succeeded') {
+    if (credits) {
+      context.creditPaymentReceipt = { checkoutId: context.checkout!.id, paymentIntentId: intent.id };
+    }
     await services.success();
     return;
   }
   if (['requires_payment_method', 'canceled'].includes(intent.status)) {
+    if (credits && intent.status === 'requires_payment_method' && !intent.last_payment_error) {
+      await services.park('pending_confirmation', '原额度付款尚无明确拒付回执，继续只读核对');
+      return;
+    }
+    recordCreditDecline(services, intent.id);
     await services.command('finish', {
       status: 'failed',
       paymentOutcome: 'failed',

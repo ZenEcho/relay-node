@@ -5,9 +5,12 @@ export class DemoTransport implements Transport {
   private environment!: Environment;
   private willRenew = true;
   private checkoutId = '';
+  private creditPurchase: Record<string, unknown> | undefined;
+  private currency = 'php';
+  private customConfirmed = false;
   private hostedConfirmed = false;
   private hostedApproved = false;
-  constructor(private delay = 180) {}
+  constructor(private delay = 180, private creditCurrency = 'clp') {}
   async initialize(environment: Environment) {
     this.environment = environment;
   }
@@ -24,7 +27,7 @@ export class DemoTransport implements Transport {
           'fl=demo',
           'h=' + u.hostname,
           'ip=192.0.2.' + (10 + (parseInt(suffix.slice(0, 2), 16) % 100)),
-          'loc=' + this.environment.country,
+          'loc=' + (this.environment.country || 'US'),
           'ts=0',
         ].join('\n') + '\n',
         data: null,
@@ -70,18 +73,30 @@ export class DemoTransport implements Transport {
         expiresAt: new Date(Date.now() + 60000).toISOString(),
       };
     } else if (u.pathname.endsWith('/checkout')) {
-      const mode = JSON.parse(input.body || '{}').checkout_ui_mode;
+      const request = JSON.parse(input.body || '{}');
+      const mode = request.checkout_ui_mode;
+      this.creditPurchase = request.credit_purchase_data;
+      this.currency = (this.creditPurchase ? this.creditCurrency : String(request.billing_details?.currency || 'php')).toLowerCase();
       this.checkoutId = (mode === 'hosted' ? 'cs_live_demo' : 'oaics_demo') + suffix;
-      data = { internal_checkout_session_id: this.checkoutId };
+      data = {
+        internal_checkout_session_id: this.checkoutId,
+        ...(this.creditPurchase ? {
+          checkout_kind: 'standalone_credit',
+          checkout_ui_mode: mode,
+          processor_entity: 'openai_llc',
+          credit_purchase_data: this.creditPurchase,
+        } : {}),
+      };
     } else if (u.pathname.endsWith('/taxes'))
       data = {
         checkout_session: {
           id: this.checkoutId || 'oaics_demo' + suffix,
           publishable_key: 'pk_test_demo',
           amount_total: 2000,
-          currency: String(JSON.parse(input.body || '{}').currency || 'usd').toLowerCase(),
-          mode: 'subscription',
+          currency: this.creditPurchase ? this.currency : String(JSON.parse(input.body || '{}').currency || 'usd').toLowerCase(),
+          mode: this.creditPurchase ? 'payment' : 'subscription',
           processor_entity: 'openai_llc',
+          ...(this.creditPurchase ? { checkout_kind: 'standalone_credit', credit_purchase_data: this.creditPurchase } : {}),
         },
       };
     else if (u.pathname.endsWith('/stripe_client_bootstrap')) data = { publishable_key: 'pk_test_demo' };
@@ -93,7 +108,11 @@ export class DemoTransport implements Transport {
         status: this.hostedConfirmed && this.hostedApproved ? 'complete' : 'open',
         payment_status: this.hostedConfirmed && this.hostedApproved ? 'paid' : 'unpaid',
         amount_total: 2000,
-        currency: 'php',
+        currency: this.currency,
+        ...(this.creditPurchase ? {
+          total_summary: { due: 2000 },
+          ...(this.hostedConfirmed && !this.hostedApproved ? { submission_attempt: { state: 'requires_approval' } } : {}),
+        } : {}),
         elements_session: { id: 'elements_session_demo' + suffix, config_id: 'cfg_demo' + suffix },
       };
     } else if (u.pathname.endsWith('/checkout/approve')) {
@@ -106,14 +125,28 @@ export class DemoTransport implements Transport {
       data = {
         status: 'success',
         client_secret: 'pi_demo' + suffix + '_secret_demo',
-        confirm_return_url: 'https://chatgpt.com/',
+        ...(this.creditPurchase ? {} : { confirm_return_url: 'https://chatgpt.com/' }),
       };
-    else if (u.pathname.includes('/payment_intents/')) data = { id: 'pi_demo' + suffix, status: 'succeeded' };
-    else if (u.pathname.includes('/checkout/openai_llc/'))
+    else if (u.pathname.includes('/payment_intents/')) {
+      if (u.pathname.endsWith('/confirm')) this.customConfirmed = true;
+      data = { id: 'pi_demo' + suffix, status: 'succeeded' };
+    } else if (u.pathname.includes('/checkout/openai_llc/')) {
+      const paid = !this.creditPurchase || this.customConfirmed || (this.hostedConfirmed && this.hostedApproved);
       data = {
-        checkout_session: { id: 'oaics_demo' + suffix, status: 'complete', payment_status: 'paid' },
+        checkout_session: {
+          id: this.checkoutId || 'oaics_demo' + suffix,
+          status: paid ? 'complete' : 'open',
+          payment_status: paid ? 'paid' : 'unpaid',
+          ...(this.creditPurchase ? {
+            processor_entity: 'openai_llc',
+            publishable_key: 'pk_test_demo',
+            checkout_kind: 'standalone_credit',
+            credit_purchase_data: this.creditPurchase,
+            currency: this.currency,
+          } : {}),
+        },
       };
-    else if (u.pathname.endsWith('/subscriptions/cancel')) {
+    } else if (u.pathname.endsWith('/subscriptions/cancel')) {
       this.willRenew = false;
       data = { success: true };
     } else if (u.pathname.endsWith('/subscriptions')) data = { will_renew: this.willRenew };

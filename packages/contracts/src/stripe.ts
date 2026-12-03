@@ -10,6 +10,7 @@ export type StripeTokenRequest = {
   customerSessionClientSecret?: string;
   amountMinor: number;
   currency: string;
+  mode?: 'payment' | 'subscription';
   billing: Billing;
   returnUrl: string;
   cardLastFour: string;

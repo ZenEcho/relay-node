@@ -11,6 +11,8 @@ import {
   rejectedSessionRefresh,
 } from './session-refresh.js';
 import type { ExecutionServices } from './services.js';
+import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
+import { bindCreditAccount } from './credit-checkout.js';
 
 const CHECKOUT_PATH = '/backend-api/payments/checkout';
 
@@ -203,6 +205,9 @@ export async function preflightExecution(services: ExecutionServices) {
     verifySessionIdentity(services.context, refreshed);
     services.context.session = refreshed;
   }
+  const { context, assignment } = services;
+  const credits = isCreditPaymentPlan(assignment.run.workflow.plan);
+  if (credits) bindCreditAccount(context, assignment.demo);
   services.context.billing ||= services.assignment.billing ? { ...services.assignment.billing } : null;
   if (!services.context.billingEmailBinding) {
     const binding = bindBillingEmail(services.context, 'chatgpt', services.context.billing?.email);
@@ -223,7 +228,7 @@ export async function preflightExecution(services: ExecutionServices) {
       });
   } else bindBillingEmail(services.context, 'chatgpt');
   services.assignment.billing = services.context.billing || undefined;
-  const { context, assignment } = services;
+  if (credits) return false;
   if (
     forceSessionRefresh ||
     !context.originalSubscription ||

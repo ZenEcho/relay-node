@@ -4,10 +4,12 @@ import { verifySessionIdentity } from './credentials.js';
 import type { ExecutionServices } from './services.js';
 import { cancelSubscriptionRenewal } from './subscription-renewal.js';
 import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
+import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
 export async function cleanupExecution(services: ExecutionServices) {
   throwIfExecutionAborted(services.signal);
   const cleanup = (services.context.cleanup ||= {});
   const config = services.assignment.run.workflow.cleanup;
+  const credits = isCreditPaymentPlan(services.assignment.run.workflow.plan);
   const chat = services.cleanupChat || services.chat;
   let unsavedEffect = false;
   const perform = async (name: string, enabled: boolean, action: () => Promise<void>) => {
@@ -77,9 +79,11 @@ export async function cleanupExecution(services: ExecutionServices) {
           ).toString(),
         ).iat?.toString();
       } catch {}
+      const refreshPath = credits ? '/backend-api/invoices' : '/backend-api/subscriptions/cancel';
       const refreshed = await chat(
         '强制刷新最新 Session',
-        '/api/auth/session?refresh=true&reason=token_expired&method=POST&path=%2Fbackend-api%2Fsubscriptions%2Fcancel',
+        '/api/auth/session?refresh=true&reason=token_expired&method=' + (credits ? 'GET' : 'POST') +
+          '&path=' + encodeURIComponent(refreshPath),
         undefined,
         {
           'cache-control': 'no-cache',
@@ -183,7 +187,7 @@ export async function cleanupExecution(services: ExecutionServices) {
     }
   };
   await perform('refresh', config.refresh, refreshSession);
-  await perform('registration', true, async () => {
+  await perform('registration', !credits, async () => {
     if (services.assignment.run.dispatches.registration)
       throw new Error('原完成登记已派发但回执未确认，保留付款成功，不重复登记');
     // Open the browser and validate its Session before consuming the one-time registration grant.
@@ -196,7 +200,7 @@ export async function cleanupExecution(services: ExecutionServices) {
     });
     if (result.success !== true) throw new Error('商户尚未确认原订阅完成登记');
   });
-  await perform('cancel', config.cancel, async () => {
+  await perform('cancel', config.cancel && !credits, async () => {
     await cancelSubscriptionRenewal(authenticated, services.context.accountId);
     services.context.renewalStatus = 'cancelled';
   });

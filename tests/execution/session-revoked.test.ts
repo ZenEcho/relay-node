@@ -36,7 +36,7 @@ function fixture(refresh: 'ok' | 'rejected' | 'http' | 'foreign' | 'expired' = '
   const refreshedToken = jwt(now() - 10, now() + 6 * 86400);
   const services = {
     context,
-    assignment: { mode: 'execute', paymentEnabled: true },
+    assignment: { mode: 'execute', paymentEnabled: true, run: { workflow: { plan: 'gpt_plus' } } },
     setStage: (stage: string) => {
       context.phase = stage;
     },

@@ -2,7 +2,11 @@ import { reconcileHostedCheckout } from './hosted-checkout.js';
 import { form } from './http-utils.js';
 import type { ExecutionServices } from './services.js';
 import { paymentIntentFromResponse } from './intent-binding.js';
+import { creditQuantity } from '../../../../packages/rules/src/plans.js';
+import { assertCreditCheckout, bindCreditMerchantReceipt } from './credit-checkout.js';
 export async function reconcilePayment(services: ExecutionServices) {
+  const workflow = services.assignment.run.workflow;
+  const quantity = creditQuantity(workflow.plan, workflow.creditQuantity);
   const challenge = services.context.challenge;
   if (
     challenge &&
@@ -108,7 +112,15 @@ export async function reconcilePayment(services: ExecutionServices) {
     if (returnedId && returnedId !== checkout.id) throw new Error('商户查询返回了其他结账');
     if (snapshot.processor_entity && snapshot.processor_entity !== checkout.processor_entity)
       throw new Error('商户查询处理方不匹配');
-    if (snapshot.status === 'complete' && snapshot.payment_status === 'paid' && returnedId === checkout.id) {
+    if (quantity !== undefined) assertCreditCheckout(snapshot, {
+      checkoutId: checkout.id,
+      processorEntity: checkout.processor_entity,
+      accountId: services.context.accountId,
+      quantity,
+    });
+    if (quantity !== undefined
+      ? bindCreditMerchantReceipt(services, snapshot)
+      : snapshot.status === 'complete' && snapshot.payment_status === 'paid' && returnedId === checkout.id) {
       await services.success();
       return;
     }
@@ -127,6 +139,7 @@ export async function reconcilePayment(services: ExecutionServices) {
     // alone, and never override a successful checkout above.
     const confirmation = services.context.merchantConfirmation;
     if (
+      quantity === undefined &&
       ['subscription_limit', 'checkout_region_unavailable'].includes(confirmation?.status) &&
       !confirmation.client_secret &&
       !confirmation.payment_intent &&

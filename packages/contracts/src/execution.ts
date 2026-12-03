@@ -93,6 +93,8 @@ export type RuntimeContext = {
   // Hosted 支付页的应付金额（含税）。更新账单地区会重算税额，expected_amount
   // 必须用它，而不是 /taxes 快照上的 amount_total。
   hostedAmount?: number;
+  creditPaymentReceipt?: { checkoutId: string; paymentIntentId?: string };
+  creditPaymentDecline?: { checkoutId: string; paymentIntentId?: string };
   // When the Stripe Elements session was opened. `time_on_page` on the
   // confirmation token is milliseconds since the bundle loaded; a value that
   // cannot come from this clock is a signal rather than a detail.
@@ -115,6 +117,7 @@ export type ExecutionSnapshot = {
   order: { cdkPaymentCurrency?: string };
   workflow: {
     plan: string;
+    creditQuantity?: number;
     checkoutMode?: 'custom' | 'hosted';
     // Set on a card-decline mode-fallback attempt: the mode that already
     // declined for this order. Official mode wins, so a fallback that comes

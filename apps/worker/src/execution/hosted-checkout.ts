@@ -3,6 +3,8 @@ import { UpstreamError, form } from './http-utils.js';
 import { idempotencyKey } from './stripe-client.js';
 import type { ExecutionServices } from './services.js';
 import { paymentIntentFromResponse } from './intent-binding.js';
+import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
+import { bindCreditMerchantReceipt, creditCheckoutCurrency, recordCreditDecline } from './credit-checkout.js';
 
 const VERSION = '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1';
 // Public merchant key from oa-pay-protocol-go; the original payment page must accept it before card access.
@@ -153,6 +155,35 @@ function bindPage(services: ExecutionServices, data: any) {
   if (returned && returned !== checkout.id) throw new Error('Stripe Hosted 响应属于其他结账');
   return page;
 }
+function pageCheckoutId(page: any) {
+  return page.checkout_session_id || page.session_id || page.id;
+}
+function validateHostedCreditCurrency(services: ExecutionServices, page: any) {
+  const currency = creditCheckoutCurrency(page);
+  if (currency && currency !== services.context.currency)
+    throw new Error('Stripe 返回的币种与原额度结账不一致');
+}
+export function assertHostedCreditQuote(services: ExecutionServices, page: any, updated = false) {
+  const amount = updated ? summaryAmount(page) : hostedAmountTotal(page);
+  if (
+    pageCheckoutId(page) !== services.context.checkout?.id || amount === undefined || amount <= 0 ||
+    (page.status != null && !['open', 'incomplete'].includes(page.status)) ||
+    (page.payment_status != null && page.payment_status !== 'unpaid') ||
+    creditCheckoutCurrency(page) !== services.context.currency
+  )
+    throw terminalError('Stripe 未返回原 Hosted 额度结账的应付金额或币种');
+  return amount;
+}
+function failHostedSubmission(services: ExecutionServices, page: any) {
+  const rejected = hostedSubmissionFailure(page);
+  if (!rejected) return;
+  if (isCreditPaymentPlan(services.assignment.run.workflow.plan)) {
+    if (pageCheckoutId(page) !== services.context.checkout?.id)
+      throw new Error('Stripe 拒付回执缺少原额度结账标识');
+    recordCreditDecline(services);
+  }
+  throw rejectedError('Hosted 原结账提交被 Stripe 拒绝：' + rejected);
+}
 function pageFields(services: ExecutionServices) {
   const c = services.context;
   c.clientSessionId ||= randomUUID();
@@ -184,6 +215,7 @@ export async function readHostedPage(services: ExecutionServices) {
 }
 export async function prepareHostedCheckout(services: ExecutionServices) {
   const c = services.context;
+  const credits = isCreditPaymentPlan(services.assignment.run.workflow.plan);
   if (!c.key)
     c.key = (
       await services.chat('读取 Hosted 付款配置', '/backend-api/payments/stripe_client_bootstrap', {})
@@ -192,7 +224,7 @@ export async function prepareHostedCheckout(services: ExecutionServices) {
   if (c.hostedAddressReady) return;
   const page = await readHostedPage(services);
   if (page.elements_session?.id) c.hostedElementsId = page.elements_session.id;
-  c.hostedAmount = hostedAmountTotal(page) ?? c.hostedAmount;
+  c.hostedAmount = credits ? assertHostedCreditQuote(services, page) : hostedAmountTotal(page) ?? c.hostedAmount;
   const billing = c.billing!;
   const fields: Record<string, any> = pageFields(services);
   for (const [stripe, local] of [
@@ -227,13 +259,17 @@ export async function prepareHostedCheckout(services: ExecutionServices) {
   }
   c.paymentPage = bindPage(services, updated);
   // 页面更新后返回的应付金额就是官方的最终数字，直接采纳，不自己推算。
-  c.hostedAmount = summaryAmount(c.paymentPage) ?? c.hostedAmount;
+  c.hostedAmount = credits
+    ? assertHostedCreditQuote(services, c.paymentPage, true)
+    : summaryAmount(c.paymentPage) ?? c.hostedAmount;
   c.hostedAddressReady = true;
   await services.checkpoint('hosted_address_ready');
 }
 export async function submitHostedCheckout(services: ExecutionServices) {
   const c = services.context,
     checkout = c.checkout!;
+  const plan = services.assignment.run.workflow.plan;
+  const credits = isCreditPaymentPlan(plan);
   const amount = c.hostedAmount ?? c.snapshot?.amount_total;
   if (!Number.isSafeInteger(amount) || amount < 0 || !c.confirmationToken)
     throw new Error('Hosted 原结账金额或令牌无效');
@@ -261,20 +297,23 @@ export async function submitHostedCheckout(services: ExecutionServices) {
       idempotencyKey: idempotencyKey(services.assignment.run.id, checkout.id, c.confirmationToken),
     },
   );
-  c.paymentPage = bindPage(services, data);
-  c.hostedAmount = summaryAmount(c.paymentPage) ?? c.hostedAmount;
-  const rejected = hostedSubmissionFailure(c.paymentPage);
-  if (rejected) throw rejectedError('Hosted 原结账提交被 Stripe 拒绝：' + rejected);
-  const intent = paymentIntentFromResponse(c.paymentPage, c.intent);
+  const page = c.paymentPage = bindPage(services, data);
+  if (credits) validateHostedCreditCurrency(services, page);
+  if (!credits) c.hostedAmount = summaryAmount(page) ?? c.hostedAmount;
+  failHostedSubmission(services, page);
+  const intent = paymentIntentFromResponse(page, c.intent);
   if (intent) c.intent = intent;
   await services.checkpoint('hosted_submitted');
+  if (credits && (page.submission_attempt || page.submissionAttempt)?.state !== 'requires_approval') {
+    await reconcileHostedCheckout(services);
+    return;
+  }
   await services.requireSentinel('checkout_session_approval');
   await services.command('authorize', { action: 'merchant_approve' });
-  const plan = services.assignment.run.workflow.plan;
   const approval = await services.chat('商户 Hosted 原结账审批', '/backend-api/payments/checkout/approve', {
     checkout_session_id: checkout.id,
     processor_entity: checkout.processor_entity,
-    plan_type:
+    ...(!credits ? { plan_type:
       plan === 'gpt_pro_5x'
         ? 'prolite'
         : plan.startsWith('gpt_pro')
@@ -282,14 +321,17 @@ export async function submitHostedCheckout(services: ExecutionServices) {
           : plan === 'gpt_go'
             ? 'go'
             : 'plus',
-    locale: 'en-US',
+    locale: 'en-US' } : {}),
   });
-  if (!['approved', 'success', 'succeeded'].includes(approval.result || approval.status))
+  const acknowledged = credits && approval.result === undefined &&
+    approval.checkout_session_id === checkout.id && approval.processor_entity === checkout.processor_entity;
+  if (!acknowledged && !['approved', 'success', 'succeeded'].includes(approval.result || approval.status))
     throw new Error('Hosted 商户审批未通过：' + String(approval.result || approval.status || '响应缺少状态'));
   services.setStage('hosted_approved');
   await reconcileHostedCheckout(services);
 }
 export async function reconcileHostedCheckout(services: ExecutionServices) {
+  const credits = isCreditPaymentPlan(services.assignment.run.workflow.plan);
   // Stripe 在 OAI approve 之后才异步创建 PaymentIntent，单次读取经常还是
   // open/unpaid；先按页面轮询，再向 /poll 要终态。
   for (let round = 0; round < PAGE_ROUNDS; round++) {
@@ -298,6 +340,19 @@ export async function reconcileHostedCheckout(services: ExecutionServices) {
     if (await acceptHostedPage(services, page)) return;
     // Polling a page that can no longer change only burns the order's time.
     if (!pageIsWaitable(page)) break;
+  }
+  if (credits) {
+    const checkout = services.context.checkout!;
+    const data = await services.chat(
+      '只读核对原商户额度结账',
+      '/backend-api/payments/checkout/' + encodeURIComponent(checkout.processor_entity) + '/' + encodeURIComponent(checkout.id),
+    );
+    if (bindCreditMerchantReceipt(services, data.checkout_session || data)) {
+      await services.success();
+      return;
+    }
+    await services.park('pending_confirmation', 'Hosted 原额度付款尚未返回明确结果，仅核对原结账');
+    return;
   }
   const completion = await pollHostedCompletion(services);
   if (completion === 'paid') {
@@ -311,19 +366,22 @@ export async function reconcileHostedCheckout(services: ExecutionServices) {
 /** 页面能确认付款结果时返回 true；无证据时返回 false，由轮询继续等待。 */
 async function acceptHostedPage(services: ExecutionServices, page: any) {
   const c = services.context;
-  const rejected = hostedSubmissionFailure(page);
-  if (rejected) throw rejectedError('Hosted 原结账提交被 Stripe 拒绝：' + rejected);
+  const credits = isCreditPaymentPlan(services.assignment.run.workflow.plan);
+  if (credits) validateHostedCreditCurrency(services, page);
+  failHostedSubmission(services, page);
   if (
-    (page.checkout_session_id || page.session_id || page.id) === c.checkout!.id &&
+    pageCheckoutId(page) === c.checkout!.id &&
     page.status === 'complete' &&
-    (page.payment_status === 'paid' || page.payment_status === 'no_payment_required')
+    (page.payment_status === 'paid' || (!credits && page.payment_status === 'no_payment_required'))
   ) {
+    if (credits) c.creditPaymentReceipt = { checkoutId: c.checkout!.id };
     await services.success();
     return true;
   }
   const intent = paymentIntentFromResponse(page, c.intent);
   if (
     intent &&
+    (!credits || pageCheckoutId(page) === c.checkout!.id) &&
     /^pi_[a-zA-Z0-9]+$/.test(intent.id || '') &&
     String(intent.client_secret || '').startsWith(intent.id + '_secret_')
   ) {

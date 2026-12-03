@@ -303,6 +303,15 @@ for (const [name, refreshResponse] of [
 
 async function execute(
   options: {
+    plan?: string;
+    creditQuantity?: number;
+    merchantCreditCurrency?: string;
+    omitCreditTaxCurrency?: boolean;
+    omitCreditMerchantCurrency?: boolean;
+    changedCreditCurrency?: string;
+    changedCreditQuote?: number;
+    changedHostedQuote?: number;
+    cleanup?: Assignment['run']['workflow']['cleanup'];
     checkoutMode?: 'custom' | 'hosted';
     cleanupChat?: ExecutionServices['cleanupChat'];
     returnedCheckoutId?: string;
@@ -359,7 +368,7 @@ async function execute(
     initialContext?: RuntimeContext;
     checkoutReadResponse?: HttpOutput;
     authorizeFailures?: number;
-    cdkPaymentCurrency?: string;
+    cdkPaymentCurrency?: string | null;
   } = {},
 ) {
   const environment = createEnvironment('PH', options.proxyUrl || '');
@@ -367,10 +376,14 @@ async function execute(
   const assignment = {
     run: {
       id: 'custom-order',
-      order: { cdkRedeemType: 'gpt_plus', cdkPaymentCurrency: options.cdkPaymentCurrency ?? 'PHP' },
+      order: {
+        cdkRedeemType: options.plan ?? 'gpt_plus',
+        cdkPaymentCurrency: options.cdkPaymentCurrency === null ? undefined : options.cdkPaymentCurrency ?? 'PHP',
+      },
       workflow: {
-        plan: 'gpt_plus',
-        cleanup: {},
+        plan: options.plan ?? 'gpt_plus',
+        creditQuantity: options.creditQuantity,
+        cleanup: options.cleanup ?? {},
         checkoutMode: options.checkoutMode,
         billingCountry: options.billingCountry,
       },
@@ -437,7 +450,7 @@ async function execute(
   let willRenew = options.delinquentSubscription?.willRenew;
   class Transport extends DemoTransport {
     constructor() {
-      super(0);
+      super(0, options.merchantCreditCurrency);
     }
     override async request(input: HttpInput, requestOptions?: TransportRequestOptions) {
       const url = new URL(input.url);
@@ -457,6 +470,29 @@ async function execute(
         });
       requests.push(input);
       optionLog.push({ path: url.pathname, options: requestOptions });
+      if (url.pathname.endsWith('/checkout/taxes') &&
+          (options.changedCreditQuote || options.changedCreditCurrency || options.omitCreditTaxCurrency)) {
+        const response = await super.request(input);
+        const snapshot = response.data.checkout_session;
+        const recheck = requests.filter((request) => request.url.endsWith('/checkout/taxes')).length > 1;
+        if (!recheck && options.omitCreditTaxCurrency) delete snapshot.currency;
+        if (recheck && options.changedCreditQuote) snapshot.amount_total = options.changedCreditQuote;
+        if (recheck && options.changedCreditCurrency) snapshot.currency = options.changedCreditCurrency;
+        return response;
+      }
+      if (url.pathname.includes('/checkout/openai_llc/') && options.omitCreditMerchantCurrency) {
+        const response = await super.request(input);
+        delete response.data.checkout_session.currency;
+        return response;
+      }
+      if (
+        url.pathname.startsWith('/v1/payment_pages/') && input.method === 'GET' &&
+        options.changedHostedQuote && commands.some((command) => command.action === 'card')
+      ) {
+        const response = await super.request(input);
+        response.data.total_summary.due = options.changedHostedQuote;
+        return response;
+      }
       // m.stripe.com issues the device identity the payment method must name.
       if (url.hostname === 'm.stripe.com' && url.pathname === '/6')
         return { status: 200, headers: {}, body: JSON.stringify(MINTED_DEVICE), data: MINTED_DEVICE };
@@ -730,6 +766,211 @@ async function execute(
     authorizeAttempts: Object.fromEntries(authorizeAttempts),
     finish: commands.filter((c) => c.action === 'finish').at(-1)?.body,
   };
+}
+
+const creditWorkflow = {
+  plan: 'gpt_credits_custom',
+  creditQuantity: 28,
+  merchantCreditCurrency: 'php',
+  demo: false,
+  authorizer: boundAuthorizer,
+  credentialUserEmail: 'session@example.invalid',
+  credentialAccessToken: 'fixture.' +
+    Buffer.from(JSON.stringify({ 'https://api.openai.com/auth': { chatgpt_account_id: 'demo-account' } })).toString('base64url') +
+    '.signature',
+} as const;
+
+for (const checkoutMode of ['custom', 'hosted'] as const) {
+  test(`${checkoutMode} credit checkout uses the original quote and only returns bound payment evidence`, async () => {
+    const result = await execute({
+      ...creditWorkflow, checkoutMode, active: true, merchantCreditCurrency: 'clp',
+      cdkPaymentCurrency: checkoutMode === 'custom' ? 'JPY' : null,
+      billingCountry: 'US',
+      cleanup: { cancel: true, refresh: false, invoices: false },
+    });
+    assert.equal(result.finish.status, 'completed', result.finish.error);
+    assert.deepEqual(result.finish.context.creditPaymentReceipt, {
+      checkoutId: result.finish.context.checkout.id,
+      ...(checkoutMode === 'custom' ? { paymentIntentId: result.finish.context.intent.id } : {}),
+    });
+    const create = result.requests.find((request) => request.url.endsWith('/payments/checkout'))!;
+    assert.deepEqual(JSON.parse(create.body!), {
+      entry_point: 'codex_credit_purchase_modal',
+      credit_purchase_data: {
+        quantity: 28, unit: 'credit', account_id: 'demo-account', discount_offer_id: 'credit-volume-v1',
+      },
+      cancel_url: 'https://chatgpt.com/#settings/Usage',
+      checkout_ui_mode: checkoutMode,
+    });
+    assert.ok(!result.requests.some((request) => request.url.includes('/checkout_pricing_config/')));
+    const taxes = result.requests.filter((request) => request.url.endsWith('/checkout/taxes'))
+      .map((request) => JSON.parse(request.body!));
+    assert.equal(taxes[0].currency, undefined);
+    for (const body of taxes) {
+      assert.equal(body.billing_country, 'US');
+      assert.equal(body.billing_address.country, 'US');
+      assert.equal(body.billing_address.postal_code, '82414');
+    }
+    if (checkoutMode === 'custom') assert.equal(taxes[1].currency, 'clp');
+    const card = result.commands.findIndex((command) => command.action === 'card');
+    const quote = result.commands.findIndex((command) => command.body.stage === 'credit_quote_ready');
+    assert.ok(quote >= 0 && quote < card);
+    const context = result.commands[quote].body.context;
+    assert.equal(context.snapshot.currency, 'clp');
+    assert.equal(context.snapshot.id, context.checkout.id);
+    assert.ok(!result.requests.some((request) => /\/accounts\/check\/|\/subscriptions|\/checkout_session$/.test(request.url)));
+    assert.ok(!result.commands.some((c) => c.action === 'authorize' && c.body.action === 'registration'));
+    assert.equal(result.finish.context.cleanup.cancel.status, 'skipped');
+
+    const elements = new URL(result.requests.find((request) => request.url.includes('/elements/sessions?'))!.url);
+    assert.equal(elements.searchParams.get('deferred_intent[mode]'), 'payment');
+    assert.equal(elements.searchParams.get('deferred_intent[currency]'), 'clp');
+    const token = new URLSearchParams(result.requests.find((request) => request.url.endsWith('/confirmation_tokens'))!.body!);
+    assert.equal(token.get('setup_future_usage'), null);
+    assert.equal(token.get('client_context[mode]'), 'payment');
+    assert.equal(token.get('client_context[currency]'), 'clp');
+    if (checkoutMode === 'hosted') {
+      assert.equal(context.hostedAmount, 2000);
+      const approval = result.requests.find((request) => request.url.endsWith('/checkout/approve'))!;
+      assert.deepEqual(JSON.parse(approval.body!), {
+        checkout_session_id: context.checkout.id, processor_entity: 'openai_llc',
+      });
+    } else {
+      const confirm = result.requests.find((request) => request.url.endsWith('/checkout/confirm'))!;
+      assert.equal(JSON.parse(confirm.body!).confirmed_credit_amount_due_minor_units, 2000);
+      assert.equal(JSON.parse(confirm.body!).confirmed_credit_invoice_total_minor_units, 2000);
+      assert.equal(JSON.parse(confirm.body!).confirmed_credit_currency, 'clp');
+    }
+  });
+}
+
+test('a missing initial credit tax currency can come from the original merchant checkout or Hosted page', async () => {
+  for (const checkoutMode of ['custom', 'hosted'] as const) {
+    const result = await execute({
+      ...creditWorkflow,
+      checkoutMode,
+      omitCreditTaxCurrency: true,
+      omitCreditMerchantCurrency: checkoutMode === 'hosted',
+      cdkPaymentCurrency: 'USD',
+    });
+    assert.equal(result.finish.status, 'completed', result.finish.error);
+    assert.equal(result.finish.context.checkout.currency, 'PHP');
+    assert.ok(result.requests.some((request) =>
+      new URL(request.url).pathname.endsWith('/openai_llc/' + result.finish.context.checkout.id),
+    ));
+  }
+});
+
+test('a credit pricing currency is preferred to separate billing metadata', async () => {
+  const result = await execute({
+    ...creditWorkflow,
+    merchantCreditCurrency: 'clp',
+    checkoutStripe: { currency: 'CLP', billing_details: { currency: 'JPY' } },
+    taxStripe: { billing_details: { currency: 'JPY' } },
+  });
+  assert.equal(result.finish.status, 'completed', result.finish.error);
+  const firstTaxes = result.requests.find((request) => request.url.endsWith('/checkout/taxes'))!;
+  assert.equal(JSON.parse(firstTaxes.body!).currency, 'clp');
+  assert.equal(result.finish.context.checkout.currency, 'CLP');
+});
+
+test('missing or changed credit currency blocks payment without using CDK currency', async () => {
+  const missing = await execute({
+    ...creditWorkflow, omitCreditTaxCurrency: true, omitCreditMerchantCurrency: true, cdkPaymentCurrency: 'PHP',
+  });
+  assert.equal(missing.finish.status, 'failed');
+  assert.match(missing.finish.error, /结账币种缺失/);
+  assert.ok(!missing.commands.some((command) => command.action === 'card'));
+  const changed = await execute({
+    ...creditWorkflow, changedCreditCurrency: 'jpy', cdkPaymentCurrency: 'JPY',
+  });
+  assert.equal(changed.finish.status, 'failed');
+  assert.match(changed.finish.error, /结账币种.*已变化/);
+  assert.ok(!changed.commands.some((command) => command.action === 'authorize'));
+});
+
+test('a changed credit quote stops before all payment dispatches', async () => {
+  for (const options of [
+    { checkoutMode: 'custom', changedCreditQuote: 2100 },
+    { checkoutMode: 'hosted', changedHostedQuote: 2100 },
+  ] as const) {
+    const result = await execute({ ...creditWorkflow, ...options });
+    assert.equal(result.finish.status, 'failed');
+    assert.match(result.finish.error, /应付金额已变化/);
+    assert.ok(result.commands.some((command) => command.action === 'card'));
+    assert.ok(!result.commands.some((command) => command.action === 'authorize'));
+  }
+});
+
+test('bad credit quantity, conflicting identity and subscription checkout fail before card allocation', async () => {
+  for (const [options, error] of [
+    [{ creditQuantity: 0 }, /充值额度无效/],
+    [{ plan: 'gpt_credits_2500', creditQuantity: 5000 }, /充值额度无效/],
+    [{ credentialAccessToken: 'no-account-token' }, /无法核对原充值账号/],
+    [{ checkoutStripe: { checkout_kind: 'subscription' } }, /不匹配/],
+  ] as const) {
+    const result = await execute({ ...creditWorkflow, ...options });
+    assert.equal(result.finish.status, 'failed');
+    assert.match(result.finish.error, error);
+    assert.ok(!result.commands.some((command) => ['card', 'authorize'].includes(command.action)));
+  }
+});
+
+test('a setup-only credit response remains uncertain without confirming another payment', async () => {
+  const result = await execute({
+    ...creditWorkflow,
+    merchantData: { status: 'success', client_secret: 'seti_fixture_secret_fixture' },
+  });
+  assert.equal(result.finish.status, 'pending_confirmation');
+  assert.equal(result.finish.context.creditPaymentReceipt, undefined);
+  assert.equal(result.finish.context.creditPaymentDecline, undefined);
+  assert.deepEqual(result.commands.filter((c) => c.action === 'authorize').map((c) => c.body.action), ['merchant_confirm']);
+});
+
+test('a credit Intent with the wrong amount never proceeds to Stripe confirmation', async () => {
+  const result = await execute({
+    ...creditWorkflow,
+    merchantData: {
+      status: 'success',
+      payment_intent: {
+        id: 'pi_original', client_secret: 'pi_original_secret_fixture',
+        status: 'requires_confirmation', amount: 4000, currency: 'php',
+      },
+    },
+  });
+  assert.equal(result.finish.status, 'pending_confirmation');
+  assert.match(result.finish.error, /金额或币种不符/);
+  assert.equal(result.finish.context.creditPaymentReceipt, undefined);
+  assert.ok(!result.commands.some((c) => c.action === 'authorize' && c.body.action === 'stripe_confirm'));
+});
+
+for (const status of [200, 402]) {
+  test(`credit card insufficient funds (${status}) carries the bound decline and never runs cleanup`, async () => {
+    const result = await execute({
+      ...creditWorkflow,
+      intentResponse(input) {
+        const id = new URL(input.url).pathname.split('/')[3];
+        const lastError = {
+          type: 'card_error', code: 'card_declined', decline_code: 'insufficient_funds',
+          message: 'Your card has insufficient funds.',
+        };
+        const intent = {
+          id, status: 'requires_payment_method', amount: 2000, currency: 'php',
+          last_payment_error: lastError,
+        };
+        const data = status === 402 ? { error: { ...lastError, payment_intent: intent } } : intent;
+        return { status, headers: {}, data, body: JSON.stringify(data) };
+      },
+    });
+    assert.equal(result.finish.status, 'failed');
+    assert.equal(result.finish.paymentOutcome, 'failed');
+    assert.deepEqual(result.finish.context.creditPaymentDecline, {
+      checkoutId: result.finish.context.checkout.id, paymentIntentId: result.finish.context.intent.id,
+    });
+    assert.equal(result.finish.context.creditPaymentReceipt, undefined);
+    assert.ok(!result.requests.some((request) => /\/subscriptions\/|\/checkout_session$|\/invoices/.test(request.url)));
+    assert.equal(result.requests.filter((request) => request.url.endsWith('/checkout/confirm')).length, 1);
+  });
 }
 
 test('custom execution persists recovery boundaries without redundant phase or authorization checkpoints', async () => {
