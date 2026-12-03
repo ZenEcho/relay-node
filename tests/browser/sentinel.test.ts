@@ -112,12 +112,11 @@ test('checkpoint credentials cannot restore a process-local grant', async () => 
 
 const changes: [string, (context: RuntimeContext) => void][] = [
   ['account', (c) => { c.accountId = 'other'; }],
+  ['user', (c) => { c.userId = 'other'; }],
   ['device', (c) => { c.environment.deviceId = 'other'; }],
   ['proxy', (c) => { c.environment.proxyUrl = 'http://other.invalid:8080'; }],
   ['profile', (c) => { c.environment.profile = 'other'; }],
   ['headers', (c) => { c.environment.headers['accept-language'] = 'fr-FR'; }],
-  ['cookies', (c) => { c.environment.cookies.push({ name: 'session', value: 'other', domain: 'chatgpt.com' }); }],
-  ['bearer', (c) => { c.session = { accessToken: 'other' }; }],
   ['environment instance', (c) => { c.environment = structuredClone(c.environment); }],
 ];
 for (const [name, change] of changes) {
@@ -137,6 +136,77 @@ for (const [name, change] of changes) {
     assert.throws(grant.assertValid, { code: 'SENTINEL_AUTH_INVALID' });
   });
 }
+
+// 线上事故（RE-A00CA33644D8B1AF / RE-B96FFEF36C445507）：建单前强制刷新与
+// token_revoked 重放都会在签发之后换掉登录 Cookie 和 Bearer，而授权绑定的是原始
+// 凭证字节，于是一枚上游仍然认可的 Sentinel 被本地判成"凭证或环境发生变化"，
+// 整个付款阶段直接失败。
+const loginCookie = (value: string) => ({
+  name: '__Secure-next-auth.session-token',
+  value,
+  domain: 'chatgpt.com',
+  path: '/',
+  secure: true,
+  httpOnly: true,
+});
+const accessToken = (account: string, subject = 'user-1') =>
+  'header.' +
+  Buffer.from(
+    JSON.stringify({
+      sub: subject,
+      'https://api.openai.com/auth': { chatgpt_account_id: account, chatgpt_user_id: subject },
+    }),
+  ).toString('base64url') +
+  '.signature';
+
+function rotatingFixture() {
+  const { context, credentials } = fixture();
+  context.session = { accessToken: accessToken('test-account') };
+  context.environment.cookies.push(loginCookie('session-generation-1'));
+  return { context, credentials };
+}
+
+test('rotating the login Cookie and re-issuing the same account Bearer keeps the grant usable', async () => {
+  const { context, credentials } = rotatingFixture();
+  await authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', async () => {
+    // A Session refresh rotates the Cookie set and hands back a new token for
+    // the same login while the bridge is signing.
+    context.environment.cookies = [loginCookie('session-generation-2')];
+    context.session = { accessToken: accessToken('test-account') };
+    return credentials;
+  });
+  const grant = consumeSentinel(context, 'chatgpt_checkout');
+  // 触发 token_revoked 重放后，Cookie 与 Bearer 都换成了新一代。
+  context.environment.cookies = [loginCookie('session-generation-3')];
+  context.session = { accessToken: accessToken('test-account') };
+  grant.assertValid();
+  assert.equal(grant.headers['openai-sentinel-token'], credentials.token);
+});
+
+test('losing the login Cookie after signing still blocks the dispatch', async () => {
+  const { context, credentials } = rotatingFixture();
+  await authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', async () => credentials);
+  const grant = consumeSentinel(context, 'chatgpt_checkout');
+  context.environment.cookies = [];
+  assert.throws(grant.assertValid, { code: 'SENTINEL_AUTH_INVALID' });
+});
+
+test('a Bearer re-issued for another account is still rejected', async () => {
+  const { context, credentials } = rotatingFixture();
+  await assert.rejects(
+    authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', async () => {
+      context.session = { accessToken: accessToken('other-account') };
+      return credentials;
+    }),
+    { code: 'SENTINEL_AUTH_INVALID' },
+  );
+  // 换回本单账号后重新签发，再把 Bearer 换成别的账号同样必须拒绝。
+  context.session = { accessToken: accessToken('test-account') };
+  await authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', async () => credentials);
+  const grant = consumeSentinel(context, 'chatgpt_checkout');
+  context.session = { accessToken: accessToken('other-account') };
+  assert.throws(grant.assertValid, { code: 'SENTINEL_AUTH_INVALID' });
+});
 
 test('a consumed grant is checked for expiration again before transport dispatch', async (t) => {
   const { context, credentials } = fixture();

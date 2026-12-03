@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ProtocolEngine } from '../../apps/worker/src/execution/engine.js';
+import { authorizeSentinel } from '../../apps/worker/src/execution/sentinel.js';
 import { createEnvironment } from '../../packages/runtime/src/environment.js';
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -163,4 +164,44 @@ test('an expired Bearer is not replayed', async () => {
   const f = fixture({ rejection: expired });
   await assert.rejects(() => f.send(), /HTTP 401/);
   assert.equal(f.seen.length, 1);
+});
+
+// 线上事故（RE-A00CA33644D8B1AF / RE-B96FFEF36C445507）：带 Sentinel 的建单请求
+// 撞上 token_revoked 后，v0.1.52 会把 Bearer 换成登录 Cookie 当前那枚再重放，但
+// 授权绑定哈希了旧的 accessToken，重放前的本地复核直接把已签发的授权判为无效，
+// 整个付款阶段以"Sentinel 授权无效：签发后本单凭证或环境发生变化"失败。
+test('a revoked Bearer replay keeps the Sentinel grant issued for the same order', async () => {
+  const f = fixture();
+  const context = f.engine.context;
+  await authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', async () => ({
+    flow: 'chatgpt_checkout' as const,
+    observerFlow: 'chatgpt_checkout' as const,
+    pageUrl: 'https://chatgpt.com/',
+    deviceId: context.environment.deviceId,
+    environmentId: context.environment.id,
+    accountId: context.accountId!,
+    token: 'sentinel-main-token',
+    issuedAt: new Date(Date.now() - 1000).toISOString(),
+    expiresAt: new Date(Date.now() + 60000).toISOString(),
+  }));
+  const data = await (f.engine as any).rawChat(
+    '创建支付链接',
+    '/backend-api/payments/checkout',
+    { entry_point: 'codex_credit_purchase_modal' },
+  );
+  assert.equal(data.checkout_session_id, 'oaics_live');
+  assert.deepEqual(
+    f.seen.map((request: any) => request.url.replace('https://chatgpt.com', '')),
+    ['/backend-api/payments/checkout', '/api/auth/session', '/backend-api/payments/checkout'],
+  );
+  // 两次派发都带同一枚 Sentinel；被拒的那次没有进入上游 handler，重放不会重复扣款。
+  for (const request of [f.seen[0], f.seen[2]]) {
+    assert.equal(request.headers['openai-sentinel-token'], 'sentinel-main-token');
+    assert.equal(request.headers['chatgpt-account-id'], 'acct');
+  }
+  assert.notEqual(f.seen[2].headers.authorization, f.seen[0].headers.authorization);
+  const event = f.steps.find(
+    (step: any) => step.body?.step?.name === 'accessToken 已吊销 · 改用 Session 当前令牌重试',
+  );
+  assert.ok(event, '换令牌重放必须留下审计事件');
 });

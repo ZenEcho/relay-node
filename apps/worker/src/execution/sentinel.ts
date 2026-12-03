@@ -11,6 +11,8 @@ import type {
   SentinelRequest,
   SentinelAuthorizer,
 } from '../../../../packages/contracts/src/sentinel.js';
+import { hasChatgptSessionCookie } from './credentials.js';
+import { tokenClaims } from './session-refresh.js';
 // Adapters bind their result to this order's account, device and environment.
 // Browser credentials remain opaque here; a configured reference adapter also
 // checks its bridge's structured output before returning it to this boundary.
@@ -39,17 +41,41 @@ const grants = new WeakMap<
     binding: string;
   }
 >();
+// A grant is bound to the identity the token was signed for, never to the
+// credential bytes. Those rotate while an order runs: a Session refresh rotates
+// the login Cookie set, any Set-Cookie response can rotate it again, and a
+// revoked accessToken is replaced by the token the login Cookie currently
+// carries so the same write can be replayed. Hashing the raw cookies and bearer
+// therefore turned a legitimate refresh into "凭证或环境发生变化" and killed the
+// checkout, so compare the frozen environment fingerprint and the account
+// identity the credential actually proves.
+function frozenEnvironment(environment: RuntimeContext['environment']) {
+  const { cookies, ...frozen } = environment;
+  return frozen;
+}
+function credentialIdentity(context: RuntimeContext) {
+  const claims = tokenClaims(context.session?.accessToken) as Record<string, any>;
+  const auth = claims['https://api.openai.com/auth'] || {};
+  return {
+    // Claims a re-issued token must still satisfy for the same account/user.
+    subject: claims.sub,
+    account: auth.chatgpt_account_id ?? auth.chatgpt_accountId,
+    user: auth.chatgpt_user_id ?? auth.user_id,
+    // Cookie values rotate; the login Cookie itself must not disappear.
+    loginCookie: hasChatgptSessionCookie(context.environment.cookies),
+  };
+}
 function environmentBinding(context: RuntimeContext): string {
-  // Compare credentials and the complete frozen environment without logging
-  // either their values or this private digest.
+  // Compare the order identity, the frozen environment fingerprint and the
+  // credential's account claims without logging their values or this digest.
   return createHash('sha256')
     .update(
       JSON.stringify(
         {
-          environment: context.environment,
+          environment: frozenEnvironment(context.environment),
           accountId: context.accountId,
           userId: context.userId,
-          accessToken: context.session?.accessToken,
+          credential: credentialIdentity(context),
         },
         (_key, value) =>
           value && typeof value === 'object' && !Array.isArray(value)

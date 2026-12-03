@@ -31,6 +31,13 @@ export type TransportRequestOptions = {
   /** A caller may shorten the bounded retry policy for one request, never enlarge it. */
   retryBudgetMs?: number;
   retryDelaysMs?: readonly [number, number];
+  /**
+   * Whether a Set-Cookie response may replace the order's Cookie jar. Only the
+   * order's own request sequence owns that jar: a diagnostic probe can finish
+   * long after it stopped mattering and must not rewrite the frozen environment
+   * another transport is reading.
+   */
+  updateCookies?: boolean;
 };
 export type HttpOutput = {
   status: number;
@@ -390,7 +397,8 @@ export class NativeTransport implements Transport {
         continue;
       }
       this.active(generation);
-      if (response.cookies) this.environment!.cookies = response.cookies;
+      if (response.cookies && options.updateCookies !== false)
+        this.environment!.cookies = response.cookies;
       let data: any = null;
       try {
         data = JSON.parse(response.body);

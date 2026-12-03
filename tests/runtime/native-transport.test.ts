@@ -11,6 +11,7 @@ import {
 } from '../../apps/worker/src/transport/native.js';
 import { createEnvironment } from '../../packages/runtime/src/environment.js';
 import { auditError } from '../../packages/runtime/src/audit.js';
+import { egressProbeUrls } from '../../packages/runtime/src/egress.js';
 import { ProtocolEngine } from '../../apps/worker/src/execution/engine.js';
 
 async function fixture(
@@ -205,6 +206,14 @@ test('a transient GET retries on fresh sockets while preserving the helper, cook
     'private-access',
   ])
     assert.ok(!serialized.includes(secret), secret);
+});
+
+test('a diagnostic request can keep its Set-Cookie out of the order Cookie jar', async (t) => {
+  const f = await fixture(t);
+  const output = await f.transport.request(get, { updateCookies: false });
+  assert.equal(output.status, 200);
+  // 出口探测可能在任何时刻才落地，写回整罐 Cookie 会改写别的传输正在读的环境。
+  assert.equal(f.environment.cookies[0].value, 'private-cookie');
 });
 
 test('the retry limit is three total attempts and final error audit retains only safe diagnostics', async (t) => {
@@ -479,3 +488,36 @@ for (const scenario of ['recover', 'fail'])
     else assert.equal(parent.at(-1).errorDetail.transportAttempts.length, 3);
     assertNoSecrets(steps);
   });
+
+test('an exit probe may not rewrite the order Cookie jar while an order read still may', async () => {
+  const calls: { url: string; options: any }[] = [];
+  const transport = {
+    initialize: async () => {},
+    close() {},
+    async request(input: any, options: any) {
+      calls.push({ url: input.url, options });
+      return { status: 200, headers: {}, body: 'h=chatgpt.com\nip=203.0.113.42\nloc=PH\n', data: null };
+    },
+  };
+  const environment = createEnvironment('PH', '');
+  const engine = new ProtocolEngine(
+    { context: { environment }, run: {} } as any,
+    {
+      assertActive: async () => {},
+      request: async () => ({}),
+    } as any,
+    transport as any,
+  );
+  await (engine as any).request('检查本单代理出口', {
+    method: 'GET',
+    url: egressProbeUrls.primary,
+  });
+  await (engine as any).request('测试账号只读查询', {
+    method: 'GET',
+    url: 'https://chatgpt.com/backend-api/accounts/check/v4-2023-04-27',
+  });
+  // 线上事故里落后 2.3 秒的备用出口探测在签发 Sentinel 期间写回整罐 Cookie，
+  // 把已冻结的环境改掉，付款阶段直接判成"凭证或环境发生变化"。
+  assert.equal(calls[0].options.updateCookies, false);
+  assert.equal(calls[1].options.updateCookies, true);
+});

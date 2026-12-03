@@ -343,6 +343,10 @@ export class ProtocolEngine {
         // The controller/audit round trip may outlive or invalidate a grant.
         grant?.assertValid();
         const options: TransportRequestOptions = {
+          // An exit probe is diagnostic: its Set-Cookie must never rewrite the
+          // order's jar, and the losing probe can still be in flight after the
+          // first confirmed exit (it settles at any later time).
+          updateCookies: !egressProbe,
           ...(egressProbe
             ? {
                 retryBudgetMs: EGRESS_PROBE_BUDGET_MS,
