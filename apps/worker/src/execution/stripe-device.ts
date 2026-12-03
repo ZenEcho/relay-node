@@ -1,10 +1,13 @@
+import { UpstreamError } from './http-utils.js';
+import { stripeDeviceEnvelope } from './stripe-client.js';
 import type { ExecutionServices } from './services.js';
 
 // m.stripe.com mints the identifiers Stripe.js normally writes into
 // __stripe_mid/__stripe_sid. The response is server-generated, so a payment
 // method built from it names a device Stripe actually issued instead of a UUID
-// nobody has ever seen. The body carries no fingerprint and is accepted anyway;
-// the endpoint answers even to an empty object.
+// nobody has ever seen. The body carries the browser signals that describe this
+// order's exit; the endpoint also answers an empty object, so a schema change
+// costs the signals, never the device.
 const DEVICE_ENDPOINT = 'https://m.stripe.com/6';
 // Observed shape: canonical UUID plus an 8-hex suffix (44 characters).
 const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[0-9a-f]{0,24}$/i;
@@ -14,9 +17,8 @@ export async function issueStripeDevice(services: ExecutionServices) {
   if (context.stripeDevice) return context.stripeDevice;
   // Demo runs have no upstream; the placeholder identity stays in place.
   if (services.assignment.demo) return;
-  let payload: any;
-  try {
-    const response = await services.request('取得 Stripe 设备标识', {
+  const register = (body: string) =>
+    services.request('取得 Stripe 设备标识', {
       method: 'POST',
       url: DEVICE_ENDPOINT,
       headers: {
@@ -28,8 +30,26 @@ export async function issueStripeDevice(services: ExecutionServices) {
         'sec-fetch-mode': 'cors',
         'sec-fetch-dest': 'empty',
       },
-      body: '{}',
+      body,
     });
+  let payload: any;
+  try {
+    let response;
+    try {
+      response = await register(JSON.stringify(stripeDeviceEnvelope(context)));
+    } catch (error) {
+      // A rejected envelope is a schema difference, not a dead endpoint: the
+      // mint still has to happen before the payment can name a device.
+      if (!(error instanceof UpstreamError) || error.status < 400 || error.status >= 500) throw error;
+      await services.log({
+        name: '登记本单 Stripe 设备',
+        status: 'pending',
+        category: 'event',
+        response: { envelope: 'rejected' },
+        error: '设备信封被 m.stripe.com 拒绝，改用空对象重新登记',
+      });
+      response = await register('{}');
+    }
     payload = response.data;
   } catch (error) {
     await services.log({

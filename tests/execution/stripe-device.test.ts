@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { UpstreamError } from '../../apps/worker/src/execution/http-utils.js';
 import { issueStripeDevice } from '../../apps/worker/src/execution/stripe-device.js';
 
 const ISSUED = {
@@ -36,8 +37,28 @@ test('the device identity comes from m.stripe.com and is kept on the context', a
   assert.equal(f.requests[0].name, '取得 Stripe 设备标识');
   assert.equal(f.requests[0].input.url, 'https://m.stripe.com/6');
   assert.equal(f.requests[0].input.method, 'POST');
-  assert.equal(f.requests[0].input.body, '{}');
+  const envelope = JSON.parse(f.requests[0].input.body);
+  assert.equal(envelope.v, '2');
+  assert.equal(envelope.url, 'https://chatgpt.com/');
+  assert.equal(envelope.referrer, 'https://chatgpt.com/');
+  assert.equal(envelope.lang, 'en-US');
+  assert.deepEqual(envelope.sr, [1920, 1080]);
   assert.equal(f.logs.at(-1).status, 'succeeded');
+});
+
+test('a rejected envelope is retried with the empty object that still mints ids', async () => {
+  const logged: any[] = [];
+  const f = fixture({
+    request: async (name: string, input: any) => {
+      if (input.body === '{}') {
+        return { status: 200, headers: {}, body: JSON.stringify(ISSUED), data: ISSUED };
+      }
+      throw new UpstreamError('HTTP 400：bad request', 400, {});
+    },
+  });
+  const device = await issueStripeDevice(f.services);
+  assert.deepEqual(device, ISSUED);
+  assert.equal(f.logs.some((event: any) => event.status === 'pending'), true);
 });
 
 test('a registered device is never reissued for the same context', async () => {

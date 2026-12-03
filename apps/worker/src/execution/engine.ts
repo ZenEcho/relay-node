@@ -25,7 +25,7 @@ import { stripeIntegrationError } from './stripe-response.js';
 import { trace, auditError, auditRequest, type AuditEntry } from '../../../../packages/runtime/src/audit.js';
 import { retryAfterMs } from '../../../../packages/rules/src/http.js';
 import { bindStripeCheckoutConfiguration } from './stripe-configuration.js';
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Assignment, Control } from '../runtime/controller.js';
 import { NativeTransportError, type Transport, type HttpInput } from '../transport/native.js';
 import { loadCredential } from './credentials.js';
@@ -33,6 +33,12 @@ import { isExpiredAccessToken, refreshExpiredAccessToken } from './session-refre
 import { paymentPlan } from '../../../../packages/rules/src/plans.js';
 import { billingPostalCodeOptional } from '../../../../packages/rules/src/billing.js';
 import { issueStripeDevice } from './stripe-device.js';
+import {
+  pageDwellMs,
+  paymentElementAttribution,
+  paymentUserAgent,
+  stripeDeviceIds,
+} from './stripe-client.js';
 import { authorizeSentinel, consumeSentinel, type SentinelGrant } from './sentinel.js';
 import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 import type { StripeTokenProvider } from '../../../../packages/contracts/src/stripe.js';
@@ -49,8 +55,6 @@ const CHAT = 'https://chatgpt.com',
   STRIPE = 'https://api.stripe.com';
 const STRIPE_VERSION =
   '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1';
-// Compatibility metadata from oa-pay-protocol-go; tokenization remains HTTP.
-const STRIPE_JS_VERSIONS = ['628eb3cacd', 'a44b454c', 'd21f1cd6', '9c1e8d52', 'f7a3b211', '692f102a8f'];
 // Exit probes are diagnostics; a dead endpoint must not burn the order's time.
 const EGRESS_PROBE_BUDGET_MS = 6000;
 const EGRESS_PROBE_RETRY_DELAYS = [500, 1000] as const;
@@ -743,6 +747,9 @@ export class ProtocolEngine {
         )
           throw new Error('Elements 响应存在冲突的会话标识');
         this.context.elements.id = sessionId;
+        // Stripe.js measures time_on_page from this moment; keep the same clock
+        // instead of guessing a plausible dwell later.
+        this.context.elementsAt = Date.now();
         await this.checkpoint('elements_ready');
       }
       if (!this.context.confirmationToken) {
@@ -800,11 +807,14 @@ export class ProtocolEngine {
               throw new Error('本单卡片资料不完整或卡片尾号不匹配');
             const month = expiry[1].padStart(2, '0'),
               year = expiry[2].length === 2 ? '20' + expiry[2] : expiry[2];
-            const jsVersion = STRIPE_JS_VERSIONS[randomInt(STRIPE_JS_VERSIONS.length)];
-            const device = this.context.stripeDevice || this.context.environment.stripeIds;
+            const device = stripeDeviceIds(this.context);
+            const agent = paymentUserAgent();
             const fields: Record<string, any> = {
               key: this.context.key,
               _stripe_version: STRIPE_VERSION,
+              // Stripe.js puts the client identity beside payment_method_data on
+              // the token request; keeping both copies is what the bundle does.
+              payment_user_agent: agent,
               'payment_method_data[type]': 'card',
               'payment_method_data[guid]': device.guid,
               'payment_method_data[muid]': device.muid,
@@ -826,8 +836,8 @@ export class ProtocolEngine {
               'payment_method_data[billing_details][address][postal_code]': billing.postalCode,
               'payment_method_data[billing_details][address][country]': billing.country,
               'payment_method_data[pasted_fields]': 'number',
-              'payment_method_data[payment_user_agent]': `stripe.js/${jsVersion}; stripe-js-v3/${jsVersion}; payment-element; deferred-intent`,
-              'payment_method_data[time_on_page]': randomInt(8000, 30001),
+              'payment_method_data[payment_user_agent]': agent,
+              'payment_method_data[time_on_page]': pageDwellMs(this.context),
               'payment_method_data[referrer]': CHAT,
               'client_context[currency]': this.context.snapshot.currency,
               'client_context[mode]': this.context.snapshot.mode || 'subscription',
@@ -844,17 +854,7 @@ export class ProtocolEngine {
               : this.context.elements.payment_method_types;
             if (Array.isArray(availableMethodTypes) && availableMethodTypes.includes('link'))
               fields['client_context[payment_method_types][1]'] = 'link';
-            const attribution = {
-              client_session_id: this.context.clientSessionId,
-              elements_session_id: this.context.elements.id,
-              elements_session_config_id: this.context.elements.config_id,
-              merchant_integration_source: 'elements',
-              merchant_integration_subtype: 'payment-element',
-              merchant_integration_version: '2021',
-              payment_intent_creation_flow: 'deferred',
-              payment_method_selection_flow: 'merchant_specified',
-            };
-            for (const [k, v] of Object.entries(attribution)) {
+            for (const [k, v] of Object.entries(paymentElementAttribution(this.context))) {
               fields[`client_attribution_metadata[${k}]`] = v;
               fields[`payment_method_data[client_attribution_metadata][${k}]`] = v;
             }
@@ -1208,6 +1208,12 @@ export class ProtocolEngine {
     this.setStage('intent_ready');
     await this.command('authorize', { action: 'stripe_confirm' });
     this.assignment.run.paymentSubmitted = true;
+    // The charge-creating call has to look like the browser that built the
+    // token: same device triple, same Stripe.js build, same referrer, and the
+    // SDK hand-off flag the card path sets. Without them Stripe sees a card
+    // confirmed by a client that never loaded Elements, which is what the
+    // issuer declined with do_not_honor on 2026-12-03.
+    const device = stripeDeviceIds(this.context);
     const confirmedIntent = await this.stripe(
       'Stripe 原 Intent 确认',
       '/v1/payment_intents/' + originalIntent.id + '/confirm',
@@ -1217,8 +1223,19 @@ export class ProtocolEngine {
         confirmation_token: this.context.confirmationToken,
         return_url: returnUrl,
         _stripe_version: STRIPE_VERSION,
-        'client_attribution_metadata[client_session_id]': this.context.clientSessionId,
-        'client_attribution_metadata[merchant_integration_source]': 'l1',
+        payment_user_agent: paymentUserAgent(),
+        guid: device.guid,
+        muid: device.muid,
+        sid: device.sid,
+        referrer: CHAT,
+        use_stripe_sdk: 'true',
+        expected_payment_method_type: 'card',
+        ...Object.fromEntries(
+          Object.entries(paymentElementAttribution(this.context)).map(([k, v]) => [
+            `client_attribution_metadata[${k}]`,
+            v,
+          ]),
+        ),
       },
     );
     if (

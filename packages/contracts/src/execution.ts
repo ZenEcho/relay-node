@@ -40,6 +40,14 @@ export type Environment = {
   country: string;
   deviceId: string;
   stripeIds: { guid: string; muid: string; sid: string };
+  // Browser-side facts every request in this order has to agree on. Stripe's
+  // device registration scores them against the exit, so they live on the
+  // environment instead of being re-invented per call site.
+  locale?: string;
+  languages?: string[];
+  timezone?: string;
+  screen?: { width: number; height: number };
+  viewport?: { width: number; height: number; dpr: number };
   cookies: Cookie[];
 };
 // This is the per-execution checkpoint, never a console database record.
@@ -84,6 +92,10 @@ export type RuntimeContext = {
   // Hosted 支付页的应付金额（含税）。更新账单地区会重算税额，expected_amount
   // 必须用它，而不是 /taxes 快照上的 amount_total。
   hostedAmount?: number;
+  // When the Stripe Elements session was opened. `time_on_page` on the
+  // confirmation token is milliseconds since the bundle loaded; a value that
+  // cannot come from this clock is a signal rather than a detail.
+  elementsAt?: number;
   checkoutResume?: {
     sourceRunId: string;
     checkoutId: string;

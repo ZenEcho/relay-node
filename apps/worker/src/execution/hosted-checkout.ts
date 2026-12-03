@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { UpstreamError, form } from './http-utils.js';
+import { paymentUserAgent, stripeDeviceIds } from './stripe-client.js';
 import type { ExecutionServices } from './services.js';
 import { paymentIntentFromResponse } from './intent-binding.js';
 
@@ -147,6 +148,20 @@ function pageFields(services: ExecutionServices) {
     'elements_options_client[saved_payment_method][enable_redisplay]': 'auto',
   };
 }
+// The hosted page confirms through the payment page, but the device and the
+// Stripe.js build still have to be the ones that minted the token, otherwise
+// the confirmation reads as coming from a different client than the token.
+function hostedClientIdentity(services: ExecutionServices) {
+  const context = services.context;
+  const device = stripeDeviceIds(context);
+  return {
+    payment_user_agent: paymentUserAgent(),
+    guid: device.guid,
+    muid: device.muid,
+    sid: device.sid,
+    referrer: CHAT,
+  };
+}
 export async function readHostedPage(services: ExecutionServices) {
   const data = await services.stripe(
     '读取 Hosted 原结账',
@@ -221,6 +236,7 @@ export async function submitHostedCheckout(services: ExecutionServices) {
     '/v1/payment_pages/' + checkout.id + '/confirm',
     {
       ...pageFields(services),
+      ...hostedClientIdentity(services),
       expected_amount: amount,
       expected_payment_method_type: 'card',
       confirmation_token: c.confirmationToken,

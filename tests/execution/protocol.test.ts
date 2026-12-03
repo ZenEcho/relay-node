@@ -1077,8 +1077,9 @@ test('production without a Stripe provider creates one API token before the auth
   assert.equal(fields.get('payment_method_data[billing_details][phone]'), null);
   assert.match(
     fields.get('payment_method_data[payment_user_agent]')!,
-    /^stripe\.js\/(628eb3cacd|a44b454c|d21f1cd6|9c1e8d52|f7a3b211|692f102a8f); stripe-js-v3\/\1; payment-element; deferred-intent$/,
+    /^stripe\.js\/a085eabb77; stripe-js-v3\/a085eabb77; payment-element; deferred-intent$/,
   );
+  assert.equal(fields.get('payment_user_agent'), fields.get('payment_method_data[payment_user_agent]'));
   assert.equal(
     fields.get('_stripe_version'),
     '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1',
@@ -1093,6 +1094,22 @@ test('production without a Stripe provider creates one API token before the auth
   assert.equal(intent.length, 1);
   assert.ok(result.requests.indexOf(tokens[0]) < result.requests.indexOf(merchant[0]));
   assert.ok(result.requests.indexOf(merchant[0]) < result.requests.indexOf(intent[0]));
+  // The charge has to name the same device and client as the token that minted
+  // it; a confirmation without them is what the issuer answered do_not_honor.
+  const confirmFields = new URLSearchParams(intent[0].body);
+  const minted = result.assignment.context.stripeDevice!;
+  assert.equal(confirmFields.get('guid'), minted.guid);
+  assert.equal(confirmFields.get('muid'), minted.muid);
+  assert.equal(confirmFields.get('sid'), minted.sid);
+  assert.equal(confirmFields.get('guid'), fields.get('payment_method_data[guid]'));
+  assert.equal(confirmFields.get('muid'), fields.get('payment_method_data[muid]'));
+  assert.equal(confirmFields.get('sid'), fields.get('payment_method_data[sid]'));
+  assert.equal(confirmFields.get('payment_user_agent'), fields.get('payment_method_data[payment_user_agent]'));
+  assert.equal(confirmFields.get('use_stripe_sdk'), 'true');
+  assert.equal(confirmFields.get('expected_payment_method_type'), 'card');
+  assert.equal(confirmFields.get('referrer'), 'https://chatgpt.com');
+  assert.equal(confirmFields.get('client_attribution_metadata[merchant_integration_source]'), 'elements');
+  assert.equal(confirmFields.get('client_attribution_metadata[elements_session_id]'), fields.get('client_attribution_metadata[elements_session_id]'));
   assert.deepEqual(
     result.commands
       .filter(
