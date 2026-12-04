@@ -23,6 +23,7 @@ import {
   type CheckoutMode,
 } from './checkout-mode.js';
 import { cleanupExecution } from './cleanup.js';
+import { runUpgrade } from './upgrade.js';
 import { UpstreamError, form } from './http-utils.js';
 import { stripeIntegrationError } from './stripe-response.js';
 import { trace, auditError, auditRequest, type AuditEntry } from '../../../../packages/runtime/src/audit.js';
@@ -63,6 +64,7 @@ import {
   paymentElementAttribution,
   paymentUserAgent,
   stripeDeviceIds,
+  STRIPE_VERSION,
 } from './stripe-client.js';
 import { authorizeSentinel, consumeSentinel, type SentinelGrant } from './sentinel.js';
 import type { Billing, RuntimeContext } from '../../../../packages/contracts/src/execution.js';
@@ -78,8 +80,6 @@ import {
 } from '../../../../packages/runtime/src/transport-diagnostics.js';
 const CHAT = 'https://chatgpt.com',
   STRIPE = 'https://api.stripe.com';
-const STRIPE_VERSION =
-  '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1';
 // Exit probes are diagnostics; a dead endpoint must not burn the order's time.
 const EGRESS_PROBE_BUDGET_MS = 6000;
 const EGRESS_PROBE_RETRY_DELAYS = [500, 1000] as const;
@@ -253,7 +253,7 @@ export class ProtocolEngine {
           const result = await executionOperation(this.control.signal, () =>
             this.control.request(action, body),
           );
-          if (action === 'authorize' && ['merchant_confirm', 'merchant_approve', 'stripe_confirm', 'registration'].includes(body.action)) {
+          if (action === 'authorize' && ['merchant_confirm', 'merchant_approve', 'stripe_confirm', 'registration', 'stripe_subscription_update'].includes(body.action)) {
             this.assignment.run.dispatches[body.action] ||= new Date().toISOString();
             if (body.action !== 'registration') this.assignment.run.paymentSubmitted = true;
           }
@@ -798,8 +798,11 @@ export class ProtocolEngine {
           'cache-control': 'no-cache',
           pragma: 'no-cache',
           dnt: '1',
-          ...(this.context.snapshot?.stripe_account
-            ? { 'Stripe-Account': this.context.snapshot.stripe_account }
+          ...(this.context.snapshot?.stripe_account || this.context.stripeAccount
+            ? {
+                'Stripe-Account':
+                  this.context.snapshot?.stripe_account || this.context.stripeAccount,
+              }
             : {}),
         },
         body: body === undefined ? undefined : form(body),
@@ -843,6 +846,12 @@ export class ProtocolEngine {
       bindStripeCheckoutConfiguration(this.context);
       if (this.assignment.mode === 'reconcile' || this.assignment.run.paymentSubmitted) {
         await sampleExecutionEgress(this.services);
+        // 升级单没有原 PaymentIntent/结账会话可对冲；付款派发后重启只能轮询订阅
+        // 核对结果，绝不能落到按 Intent 对账的 reconcile 上。
+        if (workflow.operation === 'upgrade') {
+          await this.executeUpgrade();
+          return;
+        }
         await this.reconcile();
         return;
       }
@@ -870,6 +879,11 @@ export class ProtocolEngine {
         ((this.context.billingAddress || quantity !== undefined) && billing.country === 'US' && !billing.state)
       )
         throw new Error('请配置完整的默认账单地址，或等待预备地址就绪');
+      // 升级单先于建单分叉：不走 checkout、不取消续费、不开新的支付链接。
+      if (workflow.operation === 'upgrade') {
+        await this.executeUpgrade();
+        return;
+      }
       if (!this.context.checkout) {
         this.setStage('checkout');
         if (quantity === undefined) this.context.currency = await this.subscriptionCheckoutCurrency();
@@ -1361,10 +1375,14 @@ export class ProtocolEngine {
           status:
             this.assignment.run.paymentSubmitted &&
             !declined &&
-            (error as any).paymentRejected !== true
+            (error as any).paymentRejected !== true &&
+            (error as any).paymentOutcome !== 'failed'
               ? 'pending_confirmation'
               : 'failed',
-          paymentOutcome: declined || this.context.creditPaymentDecline ? 'failed' : undefined,
+          paymentOutcome:
+            declined || this.context.creditPaymentDecline || (error as any).paymentOutcome === 'failed'
+              ? 'failed'
+              : undefined,
           context: this.context,
           error: e.message,
           failureRetryable,
@@ -1431,6 +1449,9 @@ export class ProtocolEngine {
         });
       },
     );
+  }
+  private async executeUpgrade() {
+    return executionOperation(this.control.signal, () => runUpgrade(this.services));
   }
   private async reconcile() {
     return executionOperation(this.control.signal, () => reconcilePayment(this.services));

@@ -50,6 +50,23 @@ export type Environment = {
   viewport?: { width: number; height: number; dpr: number };
   cookies: Cookie[];
 };
+// 升级单的报价与绑卡状态。控制台凭 amountMinor/currency 计算开卡额度，所以
+// upgrade_quote_ready 检查点必须晚于这些字段落盘、早于请求卡片。
+export type UpgradeState = {
+  baseline: { id: string; planType: string };
+  sourcePlanType?: string;
+  targetPlan: string;
+  planName: string;
+  targetPlanType: string;
+  amountMinor: number;
+  currency: string;
+  quotedAt: string;
+  attemptId: string;
+  paymentMethodId?: string;
+  setupIntentId?: string;
+  paymentRequestSent?: boolean;
+  confirmedAt?: string;
+};
 // This is the per-execution checkpoint, never a console database record.
 export type RuntimeContext = {
   environment: Environment;
@@ -105,6 +122,8 @@ export type RuntimeContext = {
     kind: 'card_replacement' | 'prepayment_retry';
     intentId?: string;
   };
+  // 升级单在执行快照里带 operation='upgrade'；报价、订阅基线与绑卡结果存这里。
+  upgrade?: UpgradeState;
   [key: string]: any;
 };
 export type ExecutionSnapshot = {
@@ -117,6 +136,8 @@ export type ExecutionSnapshot = {
   order: { cdkPaymentCurrency?: string };
   workflow: {
     plan: string;
+    // 老单没有该字段 = purchase。升级单由节点自行从 plan 推导 planName/plan_type。
+    operation?: 'purchase' | 'upgrade';
     creditQuantity?: number;
     checkoutMode?: 'custom' | 'hosted';
     // Set on a card-decline mode-fallback attempt: the mode that already

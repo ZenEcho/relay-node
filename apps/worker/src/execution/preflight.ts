@@ -16,6 +16,7 @@ import {
 import type { ExecutionServices } from './services.js';
 import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
 import { bindCreditAccount } from './credit-checkout.js';
+import { prepareUpgradePreflight } from './upgrade.js';
 
 const CHECKOUT_PATH = '/backend-api/payments/checkout';
 // accessToken 有 10 天寿命，而 refresh token 是一次性轮换的：同一份登录只要还有
@@ -289,6 +290,8 @@ export async function preflightExecution(services: ExecutionServices) {
     });
   const { context, assignment } = services;
   const credits = isCreditPaymentPlan(assignment.run.workflow.plan);
+  // 升级单必须拿着当前订阅做方向校验：不能因为"已有有效订阅"被新购守卫拦下。
+  const upgrade = assignment.run.workflow.operation === 'upgrade';
   if (credits) bindCreditAccount(context, assignment.demo);
   services.context.billing ||= services.assignment.billing ? { ...services.assignment.billing } : null;
   if (!services.context.billingEmailBinding) {
@@ -316,6 +319,7 @@ export async function preflightExecution(services: ExecutionServices) {
     return false;
   }
   if (
+    upgrade ||
     forceSessionRefresh ||
     !context.originalSubscription ||
     (!context.checkout && context.originalSubscription.is_delinquent === true)
@@ -349,6 +353,12 @@ export async function preflightExecution(services: ExecutionServices) {
     context.userId ||= info.user?.id;
     context.originalSubscription = entitlement;
     delete context.preCheckoutRenewalCancelled;
+  }
+  if (upgrade) {
+    // 升级由节点只读当前订阅并校验档位方向；不取消续费，也不发起新购。
+    await prepareUpgradePreflight(services);
+    await services.checkpoint('subscription_ready');
+    return false;
   }
   if (!originalSubscriptionAllowsCheckout(context)) {
     if (

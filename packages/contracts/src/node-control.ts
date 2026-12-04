@@ -45,6 +45,10 @@ export type WorkerMetadata = {
   transportReady: boolean;
   paymentRuntime: 'on_demand' | 'unavailable';
   standaloneCredits?: boolean;
+  // 节点能力位。控制台只在看到升级能力后才派发 workflow.operation='upgrade' 的单。
+  capabilities?: { upgrade?: boolean };
+  // 扁平写法，兼容按单一字段读取心跳的控制台版本。
+  supportsUpgrade?: boolean;
   inFlightCount: number;
   runtimeState: string;
 };

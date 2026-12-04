@@ -12,6 +12,10 @@ const CHAT = 'https://chatgpt.com';
 // Observed 2026-12-03 (the loader also advertises stripe-js-v3/<same salt>).
 export const PINNED_STRIPE_JS_BUILD = 'a085eabb77';
 
+/** 每一次 Stripe 写请求都带的 API 版本（作为表单字段 _stripe_version 提交）。 */
+export const STRIPE_VERSION =
+  '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1';
+
 /**
  * Stripe.js payment-user-agent for the Payment Element with a deferred intent.
  * Build 48792 of the bundle concatenates exactly these segments; the browser's

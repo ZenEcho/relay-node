@@ -11,6 +11,8 @@ export async function cleanupExecution(services: ExecutionServices) {
   const cleanup = (services.context.cleanup ||= {});
   const config = services.assignment.run.workflow.cleanup;
   const credits = isCreditPaymentPlan(services.assignment.run.workflow.plan);
+  // 升级单没有原结账会话：完成登记不适用，刷新/取消续费/发票照旧。
+  const upgrade = services.assignment.run.workflow.operation === 'upgrade';
   const chat = services.cleanupChat || services.chat;
   let unsavedEffect = false;
   const perform = async (name: string, enabled: boolean, action: () => Promise<void>) => {
@@ -181,7 +183,7 @@ export async function cleanupExecution(services: ExecutionServices) {
     }
   };
   await perform('refresh', config.refresh, refreshSession);
-  await perform('registration', !credits, async () => {
+  await perform('registration', !credits && !upgrade, async () => {
     if (services.assignment.run.dispatches.registration)
       throw new Error('原完成登记已派发但回执未确认，保留付款成功，不重复登记');
     // Open the browser and validate its Session before consuming the one-time registration grant.

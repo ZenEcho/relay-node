@@ -135,6 +135,8 @@ export async function runManager(root: string) {
     transportReady: ready,
     paymentRuntime: sdkReady ? 'on_demand' : 'unavailable',
     standaloneCredits: true,
+    capabilities: { upgrade: true },
+    supportsUpgrade: true,
     inFlightCount: pending.size,
     runtimeState: upgrading ? 'updating' : status.control?.desiredState || 'running',
   });
