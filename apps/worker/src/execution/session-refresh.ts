@@ -18,6 +18,7 @@ export function sessionRefreshFailure(reason?: unknown) {
   const detail = typeof reason === 'string' && reason ? reason : 'RefreshAccessTokenError';
   return Object.assign(new Error(sessionRevokedMessage + '（令牌刷新失败：' + detail + '）'), {
     code: 'SESSION_REVOKED',
+    retryable: false,
   });
 }
 

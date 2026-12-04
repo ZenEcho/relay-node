@@ -301,6 +301,103 @@ for (const [name, refreshResponse] of [
   });
 }
 
+const rejectedLoginSession = {
+  status: 200,
+  data: { ...ordinaryLoginSession, error: 'RefreshAccessTokenError' },
+};
+const cannotParseToken = {
+  error: {
+    code: 'unauthorized_unknown',
+    message: 'Could not parse your authentication token. Please try signing in again.',
+  },
+};
+
+for (const { name, rejection, cookieResponse } of [
+  {
+    name: 'the submitted Bearer cannot be parsed and Cookie authentication returns 401',
+    rejection: cannotParseToken,
+    cookieResponse: { status: 401, data: { detail: { message: 'Unauthorized - Access token is missing' } } },
+  },
+  {
+    name: 'the submitted Bearer was revoked and Cookie authentication returns an anonymous account',
+    rejection: { error: { code: 'token_revoked' } },
+    cookieResponse: { status: 200, data: { accounts: { default: { account: { account_id: null, plan_type: 'guest' } } } } },
+  },
+]) {
+  test(`${name}: execution stops before payment and asks the customer to renew their Session`, async () => {
+    const result = await execute({
+      demo: false,
+      authorizer: boundAuthorizer,
+      credentialUserEmail: 'saved@example.invalid',
+      hasLoginSession: true,
+      refreshResponse: rejectedLoginSession,
+      sessionResponse: rejectedLoginSession,
+      accountResponse: (request) => request.headers?.authorization
+        ? { status: 401, data: rejection }
+        : cookieResponse,
+    });
+    assert.equal(result.finish.status, 'failed');
+    assert.equal(result.finish.failureRetryable, false);
+    assert.match(result.finish.error, /Session 已失效/);
+    const failure = result.commands.find((command) => command.body.step?.name === '执行失败 · subscription_check');
+    assert.equal(failure?.body.step.errorDetail.code, 'SESSION_REVOKED');
+    assert.deepEqual(result.requests.filter((request) => request.url.includes('/accounts/check/'))
+      .map((request) => request.headers?.authorization), ['Bearer test-access', undefined]);
+    assert.equal(result.requests.filter((request) => request.url.endsWith('/api/auth/session')).length, 1);
+    assert.equal(result.requests.some((request) => request.method === 'POST'), false);
+    assert.equal(result.commands.some((command) => command.action === 'card' || command.action === 'authorize'), false);
+  });
+}
+
+test('an unparseable Bearer can recover a read with the current token for the same account', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const currentToken = 'fixture.' + Buffer.from(JSON.stringify({ iat: now, exp: now + 3600 })).toString('base64url') + '.signature';
+  const result = await execute({
+    demo: false,
+    authorizer: boundAuthorizer,
+    credentialUserEmail: 'saved@example.invalid',
+    hasLoginSession: true,
+    refreshResponse: rejectedLoginSession,
+    sessionResponse: { status: 200, data: { ...ordinaryLoginSession, access_token: currentToken } },
+    accountResponse: (request) => request.headers?.authorization === 'Bearer test-access'
+      ? { status: 401, data: cannotParseToken }
+      : undefined,
+  });
+  assert.equal(result.finish.status, 'completed', result.finish.error);
+  assert.deepEqual(result.requests.filter((request) => request.url.includes('/accounts/check/'))
+    .map((request) => request.headers?.authorization), ['Bearer test-access', 'Bearer ' + currentToken]);
+});
+
+test('a foreign account in a successful account check keeps the original account mismatch', async () => {
+  const result = await execute({
+    demo: false,
+    authorizer: boundAuthorizer,
+    credentialUserEmail: 'saved@example.invalid',
+    hasLoginSession: true,
+    refreshResponse: rejectedLoginSession,
+    accountResponse: () => ({ status: 200, data: { accounts: { default: { account: { account_id: 'other' } } } } }),
+  });
+  assert.equal(result.finish.status, 'failed');
+  assert.equal(result.finish.error, '订阅查询未返回原账号');
+  assert.equal(result.finish.failureRetryable, undefined);
+  assert.equal(result.requests.some((request) => request.method === 'POST'), false);
+});
+
+test('a checkout write with an unparseable Bearer stops without replaying the POST', async () => {
+  const result = await execute({
+    demo: false,
+    authorizer: boundAuthorizer,
+    credentialUserEmail: 'saved@example.invalid',
+    checkoutResponse: { status: 401, headers: {}, data: cannotParseToken, body: JSON.stringify(cannotParseToken) },
+  });
+  assert.equal(result.finish.status, 'failed');
+  assert.equal(result.finish.failureRetryable, false);
+  assert.match(result.finish.error, /Session 已失效/);
+  assert.equal(result.requests.filter((request) => request.url.endsWith('/payments/checkout')).length, 1);
+  assert.equal(result.requests.some((request) => request.url.endsWith('/api/auth/session')), false);
+  assert.equal(result.commands.some((command) => command.action === 'card'), false);
+});
+
 async function execute(
   options: {
     plan?: string;
@@ -316,6 +413,7 @@ async function execute(
     cleanupChat?: ExecutionServices['cleanupChat'];
     returnedCheckoutId?: string;
     apiStatus?: number;
+    accountResponse?: (input: HttpInput) => Pick<HttpOutput, 'status' | 'data'> | undefined;
     active?: boolean;
     delinquentSubscription?: { willRenew?: boolean; cancellationUnconfirmed?: boolean };
     paymentEnabled?: boolean;
@@ -542,6 +640,9 @@ async function execute(
       }
       assert.notEqual(url.pathname, '/', 'Sentinel authorization must not depend on a homepage navigation');
       if (url.pathname.includes('/accounts/check/')) {
+        const accountResponse = options.accountResponse?.(input);
+        if (accountResponse)
+          return { ...accountResponse, headers: {}, body: JSON.stringify(accountResponse.data) };
         if (options.apiStatus)
           return {
             status: options.apiStatus,

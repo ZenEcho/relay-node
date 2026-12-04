@@ -101,14 +101,6 @@ function retryableAuthorize(error: unknown) {
   const status = e?.status || e?.statusCode || e?.httpResponse?.status || 0;
   return status === 0 || status === 429 || status >= 500;
 }
-// 上游认证中间件对"被吊销的 OAuth token"给出的固定错误码。
-function revokedAccessToken(output: { status: number; data?: any }) {
-  return (
-    output.status === 401 &&
-    [output.data?.error?.code, output.data?.detail?.code].includes('token_revoked')
-  );
-}
-
 // Upstream errors come in several shapes; `detail` is usually an object, so
 // interpolating it directly logged "HTTP 401：[object Object]" and hid the fact
 // that the account's access token was gone.
@@ -122,6 +114,17 @@ function upstreamMessage(data: any, fallback: string) {
   ];
   return candidates.find((value) => typeof value === 'string' && value.trim()) || fallback;
 }
+
+function rejectedChatAccessToken(output: { status: number; data?: any }) {
+  if (output.status !== 401) return;
+  if ([output.data?.error?.code, output.data?.detail?.code].includes('token_revoked'))
+    return 'token_revoked';
+  if (/\bcould not parse your authentication token\.\s*please try signing in again\b/i.test(
+    upstreamMessage(output.data, ''),
+  ))
+    return 'unauthorized_unknown';
+}
+
 // A guard that no retry can satisfy: report it once with retryable=false so the
 // console stops the order instead of replaying the same checkout.
 function terminal(message: string) {
@@ -279,7 +282,7 @@ export class ProtocolEngine {
    * 换成新的一枚；提交上来的 Session 快照往往还停在旧值。按浏览器的方式把 Cookie
    * 当前绑定的 token 取回来，账号或用户对不上就不用。
    */
-  private async renewRevokedToken(header: string): Promise<
+  private async renewRejectedToken(header: string): Promise<
     { token: string; submittedIat?: number; currentIat?: number } | undefined
   > {
     const stale = header.replace(/^Bearer\s+/i, '');
@@ -417,12 +420,17 @@ export class ProtocolEngine {
         let output = await executionOperation(this.control.signal, () =>
           transport.request(input, options),
         );
-        // 浏览器每次带上的 Bearer 都取自"登录 Cookie 当前绑定的"那枚 token；节点带
-        // 的是提交快照里的旧值。用户重新登录会让旧 token 立刻判 token_revoked，而
-        // Cookie 一直有效。这里先按浏览器的方式把当前 token 从 Session 端点取回来重
-        // 放，取不到才退回只用 Cookie。认证中间件的 401 不会进 handler，写请求重放
-        // 不会重复扣款。
-        if (revokedAccessToken(output) && input.headers?.authorization) {
+        // 先尝试登录 Cookie 当前的令牌。无法解析的令牌只重试读取请求，写请求仍沿用
+        // token_revoked 的认证中间件拒绝语义。
+        const rejection = origin === CHAT && pathname.startsWith('/backend-api/')
+          ? rejectedChatAccessToken(output)
+          : undefined;
+        let terminalAuthRejection = rejection;
+        if (
+          rejection && input.headers?.authorization &&
+          (rejection === 'token_revoked' || input.method === 'GET')
+        ) {
+          const credentialLabel = rejection === 'token_revoked' ? 'accessToken 已吊销' : 'accessToken 无法解析';
           const replay = async (
             headers: Record<string, string>,
             name: string,
@@ -437,7 +445,7 @@ export class ProtocolEngine {
               status: 'succeeded',
               request: { method: input.method, path: pathname },
               response: {
-                code: 'token_revoked',
+                code: rejection,
                 auth: headers.authorization ? 'bearer' : 'cookie',
                 message,
                 ...evidence,
@@ -447,31 +455,41 @@ export class ProtocolEngine {
               transport.request({ ...input, headers }, options),
             );
           };
-          const renewed = await this.renewRevokedToken(input.headers.authorization);
-          if (renewed)
+          const renewed = await this.renewRejectedToken(input.headers.authorization);
+          if (renewed) {
             output = await replay(
               { ...input.headers, authorization: 'Bearer ' + renewed.token },
-              'accessToken 已吊销 · 改用 Session 当前令牌重试',
-              '提交快照里的 accessToken 已被上游吊销，改用登录 Cookie 当前的 accessToken 重放同一请求',
+              credentialLabel + ' · 改用 Session 当前令牌重试',
+              '改用登录 Cookie 当前的 accessToken 重放同一请求',
               {
                 ...(renewed.submittedIat ? { submittedIat: renewed.submittedIat } : {}),
                 ...(renewed.currentIat ? { currentIat: renewed.currentIat } : {}),
               },
             );
-          if (revokedAccessToken(output) && grant && !renewed)
-            // 带 Sentinel 的写请求必须有 Bearer：纯 Cookie 重放只会换回
-            // 「Unauthorized - Access token is missing」，把真正的原因（登录会话
-            // 已失效）埋掉。直接按会话失效结束，让客户重新导出 Session。
-            throw sessionRefreshFailure('Bearer 已被吊销，登录 Cookie 当前没有可用 accessToken');
-          if (revokedAccessToken(output)) {
+            terminalAuthRejection = rejectedChatAccessToken(output);
+          }
+          // 带 Sentinel 的写请求需要 Bearer，已经确认令牌无效时不发纯 Cookie 请求。
+          if (terminalAuthRejection && !grant) {
             const cookieOnly = { ...input.headers };
             delete cookieOnly.authorization;
             output = await replay(
               cookieOnly,
-              'accessToken 已吊销 · 改用纯 Cookie 重试',
+              credentialLabel + ' · 改用纯 Cookie 重试',
               '取不到可用的 accessToken，按浏览器登录态只带 Cookie 重放同一请求',
             );
-            if (output.status < 400) this.cookieOnlyAuth = true;
+            if (output.status !== 401) {
+              // 账号检查可能以 HTTP 200 返回匿名访客帐号。
+              const succeeded = output.status >= 200 && output.status < 300;
+              const accounts = output.data?.accounts;
+              const anonymousAccountCheck = succeeded && pathname.startsWith('/backend-api/accounts/check/') &&
+                accounts?.default?.account?.plan_type === 'guest' && !Object.values(accounts).some(
+                  (entry: any) => entry?.account?.account_id || entry?.account?.id,
+                );
+              if (!anonymousAccountCheck) {
+                terminalAuthRejection = undefined;
+                if (succeeded) this.cookieOnlyAuth = true;
+              }
+            }
           }
         }
         throwIfExecutionAborted(this.control.signal);
@@ -501,6 +519,8 @@ export class ProtocolEngine {
           );
         }
         if (integrationFailure) throw integrationFailure;
+        if (terminalAuthRejection)
+          throw sessionRefreshFailure(terminalAuthRejection + '，无法恢复本单登录凭证');
         if (output.status < 200 || output.status >= 300) {
           const message = egressProbe ? name : upstreamMessage(output.data, name);
           const failure = new UpstreamError(`HTTP ${output.status}：${message}`, output.status, output.data);
