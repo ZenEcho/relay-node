@@ -13,7 +13,7 @@ function load(value: any): RuntimeContext {
   return context;
 }
 
-test('Cookie export and Session JSON do not mix different login-token generations or overwrite the original device', () => {
+test('Cookie export and Session JSON do not mix login-token generations and stamp one order device', () => {
   const expires = Math.floor(Date.now() / 1000) + 3600;
   const context = load({
     accessToken: 'test-access',
@@ -38,8 +38,14 @@ test('Cookie export and Session JSON do not mix different login-token generation
       },
     ],
   });
-  assert.equal(context.environment.deviceId, 'original-browser-device');
+  // The order's own environment id wins: the browser's device never rides along.
+  assert.notEqual(context.environment.deviceId, 'original-browser-device');
+  assert.match(context.environment.deviceId, /^[0-9a-f-]{36}$/);
   assert.equal(context.environment.cookies.filter((c) => c.name === 'oai-did').length, 1);
+  assert.equal(
+    context.environment.cookies.find((c) => c.name === 'oai-did')?.value,
+    context.environment.deviceId,
+  );
   assert.equal(context.environment.cookies.find((c) => c.name === 'oai-did')?.expires, expires);
   assert.equal(context.environment.cookies.filter((c) => /session-token/.test(c.name)).length, 2);
   assert.ok(!JSON.stringify(context.environment.cookies).includes('other-token-generation'));
@@ -94,7 +100,7 @@ test('an explicitly exported authjs cookie family remains authoritative', () => 
   assert.ok(!context.environment.cookies.some((c) => c.value === 'other-generation'));
 });
 
-test('Cookie-only credentials retain their actual device and filter unrelated domains', () => {
+test('Cookie-only credentials stamp the order device and filter unrelated domains', () => {
   const context = load([
     {
       name: 'oai-did',
@@ -108,20 +114,24 @@ test('Cookie-only credentials retain their actual device and filter unrelated do
     },
     { name: 'unrelated', value: 'omit', domain: 'other.example' },
   ]);
-  assert.equal(context.environment.deviceId, 'original-browser-device');
+  assert.notEqual(context.environment.deviceId, 'original-browser-device');
   assert.equal(context.environment.cookies.length, 2);
+  assert.equal(
+    context.environment.cookies.find((c) => c.name === 'oai-did')?.value,
+    context.environment.deviceId,
+  );
 });
 
-test('Session-only exports preserve the original browser device for official SDK binding', () => {
+test('Session-only exports validate the exported device but keep the order device', () => {
   const context = load({
     accessToken: 'test-access',
     sessionToken: 'test-session',
     statsigContext: { deviceId: 'original-browser-device' },
   });
-  assert.equal(context.environment.deviceId, 'original-browser-device');
+  assert.notEqual(context.environment.deviceId, 'original-browser-device');
   assert.equal(
     context.environment.cookies.find((c) => c.name === 'oai-did')?.value,
-    'original-browser-device',
+    context.environment.deviceId,
   );
   assert.throws(() => load({ statsigContext: { deviceId: 'bad\r\ndevice' } }), /设备标识无效/);
   const explicit = load({
@@ -134,7 +144,11 @@ test('Session-only exports preserve the original browser device for official SDK
       },
     ],
   });
-  assert.equal(explicit.environment.deviceId, 'current-cookie-device');
+  assert.notEqual(explicit.environment.deviceId, 'current-cookie-device');
+  assert.equal(
+    explicit.environment.cookies.find((c) => c.name === 'oai-did')?.value,
+    explicit.environment.deviceId,
+  );
 });
 
 for (const names of [
@@ -161,7 +175,7 @@ for (const names of [
   });
 }
 
-test('ambiguous device cookies stop instead of choosing another browser identity', () => {
+test('ambiguous device cookies stop instead of mixing two browser generations', () => {
   assert.throws(
     () =>
       load([

@@ -129,6 +129,11 @@ test('the one-shot reference bridge receives the exact original profile, device,
   assert.equal(args.platformLabel, 'Windows');
   assert.equal(args.sentinelOrigin, 'https://chatgpt.com');
   assert.equal(args.version, '20260810913b');
+  // The proof token must not leak the host process timezone or a fixed frame:
+  // it embeds this order environment's country clock and screen.
+  assert.equal(args.timezone, 'Asia/Manila');
+  assert.equal(args.screenW, f.context.environment.screen!.width);
+  assert.equal(args.screenH, f.context.environment.screen!.height);
   assert.equal(
     args.cookieHeader,
     'specific=included; oai-did=original-device; __Secure-next-auth.session-token=private-login',

@@ -57,15 +57,17 @@ export function loadCredential(context: RuntimeContext) {
   const deviceCookies = chatCookies.filter((c) => c.name === 'oai-did');
   const deviceIds = new Set(deviceCookies.map((c) => c.value));
   if (deviceIds.size > 1) throw new Error('Cookie 中存在冲突的设备标识，无法确认本单登录环境');
-  if (deviceIds.size === 1) context.environment.deviceId = deviceCookies[0].value;
-  // A Session export can carry the real browser device even without a Cookie
-  // export. Keep it instead of generating a different identity for the SDK.
-  // Explicit Cookie exports remain authoritative for their own generation.
-  if (!deviceCookies.length && session.statsigContext?.deviceId !== undefined) {
+  // A Session export names the browser that produced it, never this order's
+  // device. Adopting that id made one physical device appear twice: the customer
+  // opens the account in a macOS browser, the node replays the same oai-did from
+  // a synthetic Windows Chrome profile and a datacenter exit, and the merchant
+  // reads the pair as an impossible device. The id stays the environment's own
+  // and every imported device cookie is re-stamped below, so the Cookie, the
+  // oai-device-id header and the Sentinel proof all name one device.
+  if (session.statsigContext?.deviceId !== undefined) {
     const deviceId = session.statsigContext.deviceId;
     if (typeof deviceId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(deviceId))
       throw new Error('Session 中的设备标识无效，无法确认本单登录环境');
-    context.environment.deviceId = deviceId;
   }
   let importedSession = false;
   for (const prefix of ['__Secure-next-auth.session-token', '__Secure-authjs.session-token']) {
@@ -107,6 +109,10 @@ export function loadCredential(context: RuntimeContext) {
         sameSite: 'lax',
       });
   }
+  // One device per order: an imported oai-did keeps its position (and expiry)
+  // but takes this environment's id, so a browser export cannot smuggle a second
+  // device into the jar.
+  for (const cookie of deviceCookies) cookie.value = context.environment.deviceId;
   if (!deviceCookies.length)
     context.environment.cookies.push({
       name: 'oai-did',

@@ -89,6 +89,55 @@ const sentinelWrites: Record<string, SentinelFlow> = {
   '/backend-api/payments/checkout/confirm': 'checkout_session_approval',
   '/backend-api/payments/checkout/approve': 'checkout_session_approval',
 };
+// The merchant checkout API is a web-client contract. The reference capture
+// chatgpt.com4.har (2026-12-04, one manual Plus purchase from pricing modal to
+// paid) shows every payments route carrying the Codex web-view identity
+// headers and, at create time, a purchase attempt id, `checkout_source` and the
+// view's own telemetry; a create call without them is answered with the generic
+// risk block "Our systems have detected unusual activity. Please try again
+// later.". The paths below are exactly the routes that capture replays.
+function webCheckoutPath(pathname: string) {
+  return (
+    pathname === '/backend-api/payments/checkout' ||
+    pathname.startsWith('/backend-api/payments/checkout/') ||
+    pathname === '/backend-api/payments/checkout_session'
+  );
+}
+// The capture records this marker on the checkout view's own writes (taxes,
+// update_tax_id and confirm), never on the create call or the session read.
+const checkoutViewWrites = new Set([
+  '/backend-api/payments/checkout/taxes',
+  '/backend-api/payments/checkout/update_tax_id',
+  '/backend-api/payments/checkout/confirm',
+  '/backend-api/payments/checkout/approve',
+]);
+// oai-telemetry only rides the writes the checkout view issues (create and
+// confirm). Its shape is [version, ms since navigation start, four sample
+// counters, ms again]; the constant `[1,null]` earlier lived here was a
+// pre-paint stub and no rendered checkout ever sends it.
+function oaiTelemetry() {
+  const ms = Math.round((140 + Math.random() * 80) * 10) / 10;
+  const sample = (base: number, spread: number) => base + Math.floor(Math.random() * spread);
+  return JSON.stringify([
+    1,
+    ms,
+    sample(8, 8),
+    sample(35, 35),
+    31,
+    2,
+    0,
+    Math.round((ms + sample(1, 4)) * 10) / 10,
+  ]);
+}
+const telemetryWrites = new Set([
+  '/backend-api/payments/checkout',
+  '/backend-api/payments/checkout/confirm',
+  '/backend-api/payments/checkout/approve',
+]);
+// The capture's create call carries the main proof only; the confirm call
+// carries both proofs. Replaying the create call with an observer token the web
+// client never sends is a gratuitous divergence from the contract.
+const mainProofOnly = new Set(['/backend-api/payments/checkout']);
 /** An authorization blip is retried; an explicit refusal or abort is not. */
 function retryableAuthorize(error: unknown) {
   const e = error as {
@@ -568,6 +617,50 @@ export class ProtocolEngine {
       ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
     };
   }
+  // Checkout writes replay the browser capture instead of the generic
+  // backend-api header set: no oai-session-id / x-openai-target-* pair, plus
+  // the Codex web-view markers and telemetry the web client always sends.
+  private checkoutHeaders(path: string, extra?: Record<string, string>): Record<string, string> {
+    const c = this.context;
+    const pathname = path.split('?')[0];
+    return {
+      accept: '*/*',
+      'content-type': 'application/json',
+      origin: CHAT,
+      // The merged web view keeps the checkout in a modal on the homepage and
+      // never rewrites the referer; only the hosted page navigates away.
+      referer:
+        c.checkoutMode === 'hosted' && c.checkout
+          ? CHAT + '/checkout/' + (c.checkout.processor_entity || 'openai_llc') + '/' + c.checkout.id
+          : CHAT + '/',
+      'cache-control': 'no-cache',
+      pragma: 'no-cache',
+      dnt: '1',
+      originator: 'Codex Browser',
+      'oai-device-id': c.environment.deviceId,
+      'oai-did': c.environment.deviceId,
+      'oai-language': 'en-US',
+      priority: 'u=1, i',
+      'sec-fetch-site': 'same-origin',
+      'sec-fetch-mode': 'cors',
+      'sec-fetch-dest': 'empty',
+      'x-openai-checkout-source': 'chatgpt_web_merged',
+      'x-openai-codex-window-type': 'browser',
+      'x-openai-rate-limit-join-workspace': '1',
+      'x-openai-rejoin-pro-cta': '1',
+      'x-openai-web-frontend': 'codex_webview',
+      ...(checkoutViewWrites.has(pathname) ? { 'x-openai-codex-checkout-view': '1' } : {}),
+      ...(telemetryWrites.has(pathname) ? { 'oai-telemetry': oaiTelemetry() } : {}),
+      ...(c.session?.accessToken && !this.cookieOnlyAuth
+        ? { authorization: 'Bearer ' + c.session.accessToken }
+        : {}),
+      ...(c.accountId ? { 'chatgpt-account-id': c.accountId } : {}),
+      ...(c.metadata?.attestation ? { 'oai-web-deployment-attestation': c.metadata.attestation } : {}),
+      ...(c.metadata?.build ? { 'oai-client-build-number': c.metadata.build } : {}),
+      ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
+      ...extra,
+    };
+  }
   private async chat(name: string, path: string, body?: any, extra?: Record<string, string>) {
     try {
       return await this.rawChat(name, path, body, extra);
@@ -598,13 +691,21 @@ export class ProtocolEngine {
     }
   }
   private async rawChat(name: string, path: string, body?: any, extra?: Record<string, string>) {
-    const flow = body === undefined ? undefined : sentinelWrites[path.split('?')[0]];
+    const pathname = path.split('?')[0];
+    const flow = body === undefined ? undefined : sentinelWrites[pathname];
     const grant = flow ? consumeSentinel(this.context, flow) : undefined;
+    const web = webCheckoutPath(pathname);
+    const headers = web ? this.checkoutHeaders(path, extra) : { ...this.headers(path), ...extra };
+    // The captured web view sends no content-type on its checkout read; the
+    // generic backend-api client always does, so keep this scoped.
+    if (web && body === undefined) delete headers['content-type'];
+    const proof: Record<string, string> = { ...grant?.headers };
+    if (mainProofOnly.has(pathname)) delete proof['openai-sentinel-so-token'];
     return (
       await this.request(name, {
         method: body === undefined ? 'GET' : 'POST',
         url: CHAT + path,
-        headers: { ...this.headers(path), ...extra, ...grant?.headers },
+        headers: { ...headers, ...proof },
         body: body === undefined ? undefined : JSON.stringify(body),
       }, grant)
     ).data;
@@ -623,8 +724,47 @@ export class ProtocolEngine {
       throw new Error('结账币种必须为三位大写货币代码');
     return currency;
   }
+  // The web client pings the Sentinel gateway right before it creates the
+  // session (capture: ping 210 ms ahead of the create call). The ping carries no
+  // authorization and no order identity headers, it only marks the gateway
+  // session as live. A refused ping is recorded and the create call still goes
+  // out: the ping is not the authorization.
+  private async sentinelPing() {
+    try {
+      await this.request('Sentinel 心跳', {
+        method: 'POST',
+        url: CHAT + '/backend-api/sentinel/ping',
+        headers: {
+          accept: '*/*',
+          origin: CHAT,
+          referer: CHAT + '/',
+          'cache-control': 'no-cache',
+          pragma: 'no-cache',
+          dnt: '1',
+          priority: 'u=1, i',
+          'sec-fetch-site': 'same-origin',
+          'sec-fetch-mode': 'cors',
+          'sec-fetch-dest': 'empty',
+        },
+        body: '',
+      });
+    } catch (error) {
+      if ((error as { code?: string })?.code === 'EXECUTION_ABORTED') throw error;
+      await this.log({
+        name: 'Sentinel 心跳未通过 · 继续建单',
+        category: 'event',
+        status: 'succeeded',
+        response: { reason: (error as Error)?.message },
+      });
+    }
+  }
   private async createCheckout(requested: CheckoutMode, currency: string | undefined, quantity?: number) {
     const body = (mode: CheckoutMode) => quantity !== undefined ? {
+      // The credit modal's own create call (chatgpt.com.har, 2026-12-03) is the
+      // same web-client contract as the pricing modal's, with the credit payload
+      // in place of a plan name.
+      supports_saved_payment_link: true,
+      checkout_ui_mode: mode,
       entry_point: 'codex_credit_purchase_modal',
       credit_purchase_data: {
         quantity,
@@ -632,18 +772,30 @@ export class ProtocolEngine {
         account_id: this.context.accountId,
         discount_offer_id: 'credit-volume-v1',
       },
-      cancel_url: CHAT + '/#settings/Usage',
-      checkout_ui_mode: mode,
+      billing_details: { currency },
+      cancel_url: CHAT + '/settings/usage?tab=overview',
+      checkout_appearance: 'light',
+      checkout_source: 'chatgpt_web_merged',
+      purchase_attempt_id: randomUUID(),
+      prefetch: false,
+      supports_oaics_credit_modal: false,
     } : {
       plan_name: paymentPlan(this.assignment.run.workflow.plan).planName,
+      // The web client always sends the checkout source it came from and a
+      // per-attempt id; both are part of the merchant's checkout contract.
+      checkout_source: 'chatgpt_web_merged',
+      entry_point: 'all_plans_pricing_modal',
       billing_details: { country: this.context.environment.country, currency },
+      supports_saved_payment_link: true,
+      checkout_appearance: 'light',
       ...(mode === 'hosted'
         ? { checkout_ui_mode: 'hosted', cancel_url: CHAT + '/#pricing' }
         : {
-            entry_point: 'all_plans_pricing_modal',
             checkout_ui_mode: 'custom',
             processor_entity: 'openai_llc',
+            cancel_url: CHAT + '/?codex_upgrade_location=Upper+right+settings+menu#pricing',
           }),
+      purchase_attempt_id: randomUUID(),
     };
     let result: any;
     let attempted: CheckoutMode = requested;
@@ -897,6 +1049,7 @@ export class ProtocolEngine {
         // Pricing is an unprotected read. Obtain a separate grant only after
         // all reads, then scope it to this single checkout write.
         await this.requireSentinel('chatgpt_checkout');
+        await this.sentinelPing();
         this.setStage('checkout');
         // 官方建单接口决定这个账号能用哪种结账模式：我们只提交偏好，响应里的
         // checkout_ui_mode（或会话前缀）才是本单真实模式。
@@ -1201,10 +1354,20 @@ export class ProtocolEngine {
       try {
         confirm = await this.chat('商户付款确认', '/backend-api/payments/checkout/confirm', {
           checkout_session_id: this.context.checkout!.id,
+          // The capture saves the payment method for reuse on non-zero totals.
+          ...(quantity === undefined && (this.context.snapshot?.amount_total ?? 0) > 0
+            ? { save_payment_method_for_reuse: true }
+            : {}),
           confirm_token: this.context.confirmationToken,
           selected_payment_method_type: 'card',
           ...creditFields,
-        }, quantity !== undefined ? { 'OpenAI-Checkout-Tax-ID-Recovery': 'v1' } : undefined);
+        }, {
+          ...(quantity !== undefined ? { 'OpenAI-Checkout-Tax-ID-Recovery': 'v1' } : {}),
+          // Markers the web client adds when it asks the server to confirm the
+          // card it already tokenised.
+          'x-oaics-server-confirm-card': 'true',
+          'x-openai-checkout-method-retry': '1',
+        });
       } catch (error) {
         // Only this explicit merchant refusal is terminal. Generic 403s, lost
         // responses and any evidence of an Intent still require reconciliation.

@@ -121,6 +121,39 @@ const headers = (path, sentinel = false) => ({
       }
     : {}),
 });
+// The web client's checkout write, as recorded in chatgpt.com4.har: the Codex
+// web-view identity headers replace the generic backend-api header set.
+const webHeaders = (path, sentinel = false) => ({
+  accept: '*/*',
+  'content-type': 'application/json',
+  origin: 'https://chatgpt.com',
+  referer: context.checkout
+    ? 'https://chatgpt.com/checkout/' + context.checkout.processor_entity + '/' + context.checkout.id
+    : 'https://chatgpt.com/',
+  'cache-control': 'no-cache',
+  pragma: 'no-cache',
+  dnt: '1',
+  originator: 'Codex Browser',
+  'oai-device-id': context.environment.deviceId,
+  'oai-language': 'en-US',
+  'sec-fetch-site': 'same-origin',
+  'sec-fetch-mode': 'cors',
+  'sec-fetch-dest': 'empty',
+  'x-openai-checkout-source': 'chatgpt_web_merged',
+  'x-openai-codex-window-type': 'browser',
+  'x-openai-rate-limit-join-workspace': '1',
+  'x-openai-rejoin-pro-cta': '1',
+  'x-openai-web-frontend': 'codex_webview',
+  'oai-telemetry': '[1,null]',
+  authorization: 'Bearer ' + context.session.accessToken,
+  'chatgpt-account-id': context.accountId,
+  ...(sentinel
+    ? {
+        'openai-sentinel-token': context.sentinel,
+        ...(context.sentinelSo ? { 'openai-sentinel-so-token': context.sentinelSo } : {}),
+      }
+    : {}),
+});
 const get = (path) =>
   transport.request({
     method: 'GET',
@@ -198,25 +231,35 @@ try {
     await authorizeSentinel(context, 'chatgpt_checkout', 'https://chatgpt.com/', authorize);
     const path = '/backend-api/payments/checkout';
     currentStage = 'merchant_checkout';
+    // A/B the merchant contract: by default replay the web client capture
+    // (chatgpt.com4.har) — Codex web-view identity headers plus the full create
+    // body; --legacy-checkout sends the historical backend-api request so the
+    // risk block can be reproduced without spending a card.
+    const legacy = process.argv.includes('--legacy-checkout');
     const response = await transport.request({
       method: 'POST',
       url: 'https://chatgpt.com' + path,
-      headers: headers(path, true),
+      headers: legacy ? headers(path, true) : webHeaders(path, true),
       body: JSON.stringify({
         plan_name: 'chatgptplusplan',
-        billing_details: { country, currency },
-        entry_point: 'all_plans_pricing_modal',
-        checkout_ui_mode: 'custom',
-        processor_entity: 'openai_llc',
-        ...(process.argv.includes('--reference-warmup')
+        ...(legacy && !process.argv.includes('--reference-warmup')
           ? {
-              checkout_source: 'chatgpt_web_merged',
-              supports_saved_payment_link: true,
-              checkout_appearance: 'light',
-              cancel_url: 'https://chatgpt.com/?cta_tab=personal',
-              purchase_attempt_id: randomUUID(),
+              billing_details: { country, currency },
+              entry_point: 'all_plans_pricing_modal',
+              checkout_ui_mode: 'custom',
+              processor_entity: 'openai_llc',
             }
-          : {}),
+          : {
+              checkout_source: 'chatgpt_web_merged',
+              entry_point: 'all_plans_pricing_modal',
+              billing_details: { country, currency },
+              supports_saved_payment_link: true,
+              checkout_ui_mode: 'custom',
+              processor_entity: 'openai_llc',
+              checkout_appearance: 'light',
+              cancel_url: 'https://chatgpt.com/?codex_upgrade_location=Upper+right+settings+menu#pricing',
+              purchase_attempt_id: randomUUID(),
+            }),
       }),
     });
     const value = response.data;
@@ -226,6 +269,7 @@ try {
       value?.checkout_session?.id ||
       value?.checkout_session_id;
     report.checkoutHttpStatus = response.status;
+    report.checkoutContract = legacy ? 'backend_api' : 'web_capture';
     const header = (name) =>
       Object.entries(response.headers).find(([key]) => key.toLowerCase() === name)?.[1]?.[0];
     report.checkoutDiagnostic = {

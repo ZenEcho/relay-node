@@ -121,4 +121,4 @@ node scripts/install-reference-sentinel.mjs --directory /absolute/path/reference
 node scripts/probe-reference-sentinel.mjs --session-file /private/session.json --bridge /absolute/path/reference-sentinel/sentinel_bridge.js --transport /absolute/path/bin/relay-transport --proxy http://127.0.0.1:10809 --report /private/sentinel-report.json
 ```
 
-`--cookie-file` 可指定原账号的 Cookie 导出；`--reference-warmup` 对照上游的首页 metadata/建单字段。报告仅保存状态及未付款 checkout ID，不保存 Token 或响应秘密。签发成功与商户接受分别报告。
+`--cookie-file` 可指定原账号的 Cookie 导出；`--reference-warmup` 额外对照上游的首页 metadata。建单默认回放浏览器抓包（chatgpt.com4.har，2026-12-04 手动 Plus 付款）的请求体与 web 客户端身份头（`originator`、`x-openai-*`、`oai-telemetry`、`purchase_attempt_id`）；传 `--legacy-checkout` 则发送旧的 backend-api 建单体，用于在不消耗卡的前提下复现「Our systems have detected unusual activity」风控拦截。报告仅保存状态及未付款 checkout ID，不保存 Token 或响应秘密。签发成功与商户接受分别报告。

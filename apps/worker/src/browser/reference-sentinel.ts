@@ -339,7 +339,14 @@ export function createReferenceSentinelAuthorizer(
       ...platform,
       sentinelOrigin: page.origin,
       cores: availableParallelism(),
-      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      // The proof token embeds the browser's own clock and screen. They belong
+      // to this order's environment (built from the exit country), not to the
+      // host process timezone or a fixed frame: a PH exit that mints a token
+      // stamped "UTC" or "1920x1080" is the identity mismatch risk models score.
+      timezone: environment.timezone || Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+      ...(environment.screen
+        ? { screenW: environment.screen.width, screenH: environment.screen.height }
+        : {}),
     };
     const deadline = performance.now() + timeoutMs;
     let gatewayBridge: Awaited<ReturnType<typeof startSdkProxy>> | undefined;
