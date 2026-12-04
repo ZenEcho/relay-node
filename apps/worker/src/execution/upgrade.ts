@@ -561,6 +561,7 @@ async function settleUpgrade(services: ExecutionServices, state: UpgradeState) {
   });
   if (!confirmed)
     throw failureError('升级付款已提交，但订阅未确认生效，请核对原付款', 'pending');
+  delete state.paymentDecline;
   state.confirmedAt = new Date().toISOString();
   services.context.upgrade = state;
   await services.success();
@@ -689,6 +690,9 @@ async function submitUpgrade(
   }
   if (status === 'payment_method_failed' || status === 'failed') {
     const reason = failureReason(update, '商户拒绝了本次升级');
+    state.paymentDecline = { attemptId: state.attemptId, status, observedAt: new Date().toISOString() };
+    // If the checkpoint acknowledgement is lost, the finish still carries this same receipt.
+    await services.checkpoint('upgrade_payment_declined').catch(() => throwIfExecutionAborted(services.signal));
     await logSafely(services, {
       name: '升级请求被商户拒绝',
       category: 'event',
@@ -748,15 +752,26 @@ export async function prepareUpgradePreflight(
 export async function runUpgrade(services: ExecutionServices) {
   const target = requireUpgradeTarget(services);
   const accountId = requireAccountId(services);
-  const subscription = await readSubscription(services, accountId);
   const { upgrade: prior, upgradeBaseline, originalSubscription: entitlement } = services.context;
   if (prior?.baseline) assertUpgradeBaseline(upgradeBaseline, prior.baseline);
+  const decline = prior?.paymentDecline;
+  const declined = prior?.paymentRequestSent && !prior.confirmedAt && prior.planName === target.planName &&
+    decline?.attemptId === prior.attemptId &&
+    (decline.status === 'failed' || decline.status === 'payment_method_failed') &&
+    Number.isFinite(Date.parse(decline.observedAt));
+  const subscription = await readSubscription(services, accountId).catch((error: unknown) => {
+    throwIfExecutionAborted(services.signal);
+    if (declined) throw failureError('升级付款失败：商户已拒绝本次升级', 'failed');
+    throw error;
+  });
   // 上一次执行（或本次执行的前半段）已经让订阅变成目标套餐：只核对、不再付款。
   if (prior?.baseline && upgradeSubscriptionConfirmed(subscription, prior.baseline, target.planType)) {
     services.context.upgrade = { ...prior, confirmedAt: new Date().toISOString() };
+    delete services.context.upgrade.paymentDecline;
     await services.success();
     return;
   }
+  if (declined) throw failureError('升级付款失败：商户已拒绝本次升级', 'failed');
   assertSubscriptionUpgradable(subscription, { requireActiveUntil: !!upgradeBaseline });
   const baseline = upgradeSource(subscription, upgradeBaseline ? undefined : entitlement, target.planType);
   assertUpgradeBaseline(upgradeBaseline, baseline);

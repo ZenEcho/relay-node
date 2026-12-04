@@ -65,6 +65,7 @@ export type UpgradeState = {
   paymentMethodId?: string;
   setupIntentId?: string;
   paymentRequestSent?: boolean;
+  paymentDecline?: { attemptId: string; status: 'failed' | 'payment_method_failed'; observedAt: string };
   confirmedAt?: string;
 };
 // This is the per-execution checkpoint, never a console database record.

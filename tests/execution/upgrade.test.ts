@@ -173,6 +173,7 @@ type Scenario = {
   preview?: any;
   updateResponses?: any[];
   updateThrows?: boolean;
+  declineCheckpointThrows?: boolean;
   applied?: boolean;
   setupSecret?: string;
   setupConfirm?: (input: HttpInput) => HttpOutput;
@@ -381,6 +382,8 @@ async function execute(scenario: Scenario = {}) {
       if (action === 'authorize') return { allowed: true };
       if (action === 'checkpoint') {
         checkpoints.push(body.stage);
+        if (scenario.declineCheckpointThrows && body.stage === 'upgrade_payment_declined')
+          throw new Error('checkpoint response unavailable');
         return {};
       }
       if (action === 'finish') {
@@ -583,11 +586,38 @@ test('a merchant-declined upgrade fails the order instead of parking it', async 
   assert.equal(finish.paymentOutcome, 'failed');
   assert.equal(finish.failureRetryable, false);
   assert.match(finish.error, /升级付款失败/);
+  const decline = finish.context.upgrade.paymentDecline;
+  assert.equal(decline.attemptId, result.updateBodies[0].mutation_attempt_id);
+  assert.equal(decline.status, 'payment_method_failed');
+  assert.ok(Number.isFinite(Date.parse(decline.observedAt)));
+  const checkpointIndex = result.commands.findIndex((command) =>
+    command.action === 'checkpoint' && command.body.stage === 'upgrade_payment_declined',
+  );
+  assert.ok(checkpointIndex >= 0 && checkpointIndex < result.commands.findIndex(({ action }) => action === 'finish'));
+  assert.deepEqual(result.commands[checkpointIndex].body.context.upgrade.paymentDecline, decline);
   assert.equal(
     result.requests.filter((request) => pathOf(request) === '/backend-api/subscriptions').length,
     2,
     'one read before the quote and one before the update, no poll after a refusal',
   );
+});
+
+test('a refusal during the same upgrade continuation reaches the finish if its checkpoint response is lost', async () => {
+  const result = await execute({
+    updateResponses: [
+      { status: 'setup_required', setup_intent_client_secret: 'seti_setup2_secret_fixture' },
+      { status: 'failed' },
+    ],
+    declineCheckpointThrows: true,
+  });
+  assert.equal(result.updateBodies.length, 2);
+  assert.equal(result.updateBodies[0].mutation_attempt_id, result.updateBodies[1].mutation_attempt_id);
+  assert.ok(result.checkpoints.includes('upgrade_payment_declined'));
+  const finish = result.finishes[0];
+  assert.equal(finish.status, 'failed');
+  assert.equal(finish.paymentOutcome, 'failed');
+  assert.equal(finish.context.upgrade.paymentDecline.status, 'failed');
+  assert.equal(finish.context.upgrade.paymentDecline.attemptId, result.updateBodies[1].mutation_attempt_id);
 });
 
 test('a declined payment confirmation also marks the order failed', async () => {
@@ -609,6 +639,8 @@ test('a declined payment confirmation also marks the order failed', async () => 
   assert.equal(finish.status, 'failed');
   assert.equal(finish.paymentOutcome, 'failed');
   assert.match(finish.error, /card_declined/);
+  assert.equal(finish.context.upgrade.paymentDecline, undefined);
+  assert.ok(!result.checkpoints.includes('upgrade_payment_declined'));
 });
 
 test('a lost upgrade response is not re-sent: the poll proves the change applied', async () => {
@@ -616,6 +648,23 @@ test('a lost upgrade response is not re-sent: the poll proves the change applied
   const paid = result.finishes.find((finish) => finish.status === 'paid');
   assert.ok(paid, JSON.stringify(result.finishes));
   assert.equal(result.updateBodies.length, 1, 'the update must be sent exactly once');
+  assert.equal(paid.context.upgrade.paymentDecline, undefined);
+});
+
+test('reconciliation keeps a saved decline without replaying payment and prefers a verified upgrade', async () => {
+  const initial = await execute({ updateResponses: [{ status: 'payment_method_failed' }] });
+  const initialContext: RuntimeContext = initial.finishes[0].context;
+  assert.ok(initialContext.upgrade?.paymentDecline);
+  const resumed = await execute({ mode: 'reconcile', paymentSubmitted: true, initialContext });
+  assert.equal(resumed.updateBodies.length, 0);
+  assert.deepEqual(resumed.finishes[0].context.upgrade.paymentDecline, initialContext.upgrade.paymentDecline);
+  assert.equal(resumed.finishes[0].paymentOutcome, 'failed');
+
+  const confirmed = await execute({ mode: 'reconcile', paymentSubmitted: true, initialContext, applied: true });
+  assert.equal(confirmed.updateBodies.length, 0);
+  const paid = confirmed.finishes.find((finish) => finish.status === 'paid');
+  assert.ok(paid, JSON.stringify(confirmed.finishes));
+  assert.equal(paid.context.upgrade.paymentDecline, undefined);
 });
 
 test('a resumed upgrade reuses the quoted attempt and never re-binds a card', async () => {
