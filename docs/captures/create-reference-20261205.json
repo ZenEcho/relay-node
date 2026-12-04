@@ -1,0 +1,77 @@
+{
+  "capturedAt": "2026-12-05T00:26:16+08:00",
+  "source": "DevTools「Copy as fetch」原文（用户提供），响应为同一次 create 的 200 回包",
+  "status": "采信：这是当前生产在用的建单形状",
+  "request": {
+    "method": "POST",
+    "url": "https://chatgpt.com/backend-api/payments/checkout",
+    "headers": {
+      "accept": "*/*",
+      "accept-language": "zh-CN,zh;q=0.9,en;q=0.8,en-GB;q=0.7,en-US;q=0.6",
+      "authorization": "Bearer [REDACTED]",
+      "chatgpt-account-id": "6f25c8d0-9ad5-4798-8834-14a1e4825313",
+      "content-type": "application/json",
+      "oai-device-id": "c3419347-8a00-454c-ad42-14b8de5792ab",
+      "oai-did": "c3419347-8a00-454c-ad42-14b8de5792ab",
+      "oai-language": "zh-CN",
+      "oai-telemetry": "[1,null]",
+      "openai-sentinel-token": "[REDACTED]",
+      "originator": "Codex Browser",
+      "priority": "u=1, i",
+      "x-openai-checkout-source": "chatgpt_web_merged",
+      "x-openai-codex-window-type": "browser",
+      "x-openai-rate-limit-join-workspace": "1",
+      "x-openai-rejoin-pro-cta": "1",
+      "x-openai-web-frontend": "codex_webview",
+      "Referer": "https://chatgpt.com/?cta_tab=personal&highlight_plan=plus&promo_campaign=plus-1-month-free"
+    },
+    "note": "没有 cache-control / pragma / dnt；accept 是 */*；没有 x-openai-codex-checkout-view（那枚只在会话回读和视图自己的写上）。",
+    "body": {
+      "plan_name": "chatgptgoplan",
+      "checkout_source": "chatgpt_web_merged",
+      "entry_point": "all_plans_pricing_modal",
+      "billing_details": {
+        "country": "PH",
+        "currency": "PHP"
+      },
+      "supports_saved_payment_link": true,
+      "checkout_appearance": "light",
+      "cancel_url": "https://chatgpt.com/?cta_tab=personal&highlight_plan=plus&codex_upgrade_location=sidebar+profile&promo_campaign=plus-1-month-free#pricing",
+      "purchase_attempt_id": "329bb816-332c-4bf6-9670-6c8f4fcf5723"
+    }
+  },
+  "sessionRead": {
+    "method": "GET",
+    "url": "https://chatgpt.com/backend-api/payments/checkout/openai_llc/oaics_[SESSION_ID]?supports_business_seat_offer=true",
+    "headers": {
+      "accept": "*/*",
+      "authorization": "Bearer [REDACTED]",
+      "chatgpt-account-id": "6f25c8d0-9ad5-4798-8834-14a1e4825313",
+      "oai-device-id": "c3419347-8a00-454c-ad42-14b8de5792ab",
+      "oai-did": "c3419347-8a00-454c-ad42-14b8de5792ab",
+      "oai-language": "zh-CN",
+      "originator": "Codex Browser",
+      "priority": "u=1, i",
+      "x-openai-checkout-source": "chatgpt_web_merged",
+      "x-openai-codex-checkout-view": "1",
+      "x-openai-codex-window-type": "browser",
+      "x-openai-rate-limit-join-workspace": "1",
+      "x-openai-rejoin-pro-cta": "1",
+      "x-openai-web-frontend": "codex_webview",
+      "Referer": "https://chatgpt.com/"
+    },
+    "note": "与 create 的差别只有两枚：这里带 x-openai-codex-checkout-view: 1，且不带 oai-telemetry。"
+  },
+  "response": {
+    "tag": "custom_checkout_session",
+    "checkout_session_id": "oaics_[SESSION_ID]",
+    "checkout_ui_mode": "custom",
+    "processor_entity": "openai_llc",
+    "plan_name": "chatgptgoplan",
+    "status": "open",
+    "payment_status": "unpaid",
+    "requires_manual_approval": true,
+    "url": null,
+    "note": "请求体没有 checkout_ui_mode，回包仍是 custom/oaics_；模式以会话前缀为准。"
+  }
+}

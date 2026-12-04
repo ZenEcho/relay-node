@@ -1,0 +1,35 @@
+{
+  "capturedAt": "2026-12-04T16:06:58.776Z",
+  "capturedAtLocal": "2026-12-05 00:06",
+  "source": "DevTools 全量导出 1.devtools（78 MB）裁剪为 5 条",
+  "entryPoint": "https://chatgpt.com/（普通 web 客户端，非 Codex webview）",
+  "account": "手工登录账号（未记录邮箱）",
+  "country": "PH",
+  "currency": "PHP",
+  "planName": "chatgptplusplan",
+  "requestedMode": "custom",
+  "createdSession": "oaics_[SESSION_ID]",
+  "client": "Edge 156 / macOS",
+  "proves": [
+    "这个前端变体的建单形状（4 键体、accept: application/json、cache-control/pragma、无前端标记与设备头、渲染采样 telemetry）",
+    "同一次会话里，会话回读仍然是 Codex 视图形状（标记齐全、有 view marker）",
+    "响应 checkout_ui_mode 与真实模式无关，模式以会话前缀为准"
+  ],
+  "doesNotProve": [
+    "taxes / confirm / approve 的形状",
+    "Codex webview 客户端的 create 形状（见 chatgpt-20261204-pricing-modal-plus.har，那是另一个客户端）"
+  ],
+  "redacted": [
+    "cookie / authorization / openai-sentinel-token",
+    "会话号保留前缀（oaics_ / cs_live_）",
+    "client_secret / publishable key / acct_ / cus_",
+    "CF-Ray / Date / NEL / Report-To"
+  ],
+  "dropped": [
+    "/api/auth/session",
+    "sentinel/req 挑战交换",
+    "CES 遥测上报",
+    "Stripe/AB 分析与静态资源"
+  ],
+  "status": "不采用：另一前端变体（4 键体、带 cache 头、写请求无标记）。节点按 create-reference-20261205.json 回放。"
+}

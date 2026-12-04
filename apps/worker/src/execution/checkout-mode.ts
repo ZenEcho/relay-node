@@ -24,6 +24,11 @@ export function checkoutModeFromId(id: unknown): CheckoutMode | undefined {
  * （oaics_ → custom，cs_ → hosted），信标签就会在 hosted 分支上误判"类型不匹配"。
  * 前缀读不出来才用声明字段，再读不出来保留请求值。
  * 返回值永远可以被信任来挑选前缀校验规则。
+ *
+ * 2026-12-04 的两份真实回包把这条钉死了（docs/captures/）：
+ *   hosted 请求 → cs_live_… 会话，回包 checkout_ui_mode 与 tag 都写 custom；
+ *   custom 请求 → oaics_… 会话，回包 checkout_ui_mode 写 custom。
+ * 所以任何"按回包标签判断模式"的代码都是错的。
  */
 export function adoptCheckoutMode(
   requested: CheckoutMode,

@@ -231,6 +231,7 @@ test('a revoked Bearer replay keeps the Sentinel grant issued for the same order
     ['/backend-api/payments/checkout', '/api/auth/session', '/backend-api/payments/checkout'],
   );
   // 两次派发都带同一枚 Sentinel；被拒的那次没有进入上游 handler，重放不会重复扣款。
+  // 参考请求的建单带账号头与设备头，两处都必须与读请求一致。
   for (const request of [f.seen[0], f.seen[2]]) {
     assert.equal(request.headers['openai-sentinel-token'], 'sentinel-main-token');
     assert.equal(request.headers['chatgpt-account-id'], 'acct');

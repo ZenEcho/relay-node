@@ -1,0 +1,49 @@
+{
+  "capturedAt": [
+    "2026-12-04T15:57:12.312Z",
+    "2026-12-04T15:58:01.734Z"
+  ],
+  "capturedAtLocal": [
+    "2026-12-04 23:57",
+    "2026-12-04 23:58"
+  ],
+  "source": "DevTools 全量导出 cs_live和oaics_.devtools（2.5 MB）裁剪为 3 条：两次建单 + 一次 sentinel ping",
+  "account": "同一登录态的 macOS Edge 会话（未记录邮箱）",
+  "country": "PH",
+  "currency": "PHP",
+  "planName": "chatgptplusplan",
+  "client": "Edge 156 / macOS",
+  "proves": [
+    "checkout_ui_mode 在请求里被官方采纳：hosted → cs_live_ 会话，custom → oaics_ 会话",
+    "响应里的 checkout_ui_mode 会撒谎：hosted 建单回包写 checkout_ui_mode=custom、tag=custom_checkout_session，但会话号是 cs_live_；真实模式以会话前缀为准",
+    "两种模式的请求体都很小：hosted 只有 {cancel_url, plan_name, billing_details, checkout_ui_mode}；custom 只有 {entry_point, plan_name, billing_details, checkout_ui_mode}",
+    "这一抓包里的请求不带 originator / x-openai-web-frontend 等 Codex 标记，也不带 oai-device-id / oai-did，但带 cache-control / pragma 与一份真实的 oai-telemetry 采样数组"
+  ],
+  "doesNotProve": [
+    "pricing modal 的 hosted 建单形状（本抓包的 hosted 来自设置页升级面板，是另一个前端）",
+    "taxes / confirm / approve 的请求形状",
+    "oai-telemetry 的 8 元数组取值规律（本抓包只给了两个样本：[1,345.6,9,250,21,2,0,349] 与 [1,151.3,11,73,22,2,0,155]）"
+  ],
+  "surfaceDifferences": {
+    "pricing modal（chatgpt-20261204-pricing-modal-plus.har）": {
+      "headers": "accept: */*；Codex 标记齐全；oai-device-id + oai-did；无 cache-control/pragma/dnt；oai-telemetry: [1,null]",
+      "body": "plan_name + checkout_source + entry_point + billing_details + supports_saved_payment_link + checkout_appearance + cancel_url + purchase_attempt_id"
+    },
+    "设置页升级面板（本文件）": {
+      "headers": "accept: application/json；无 Codex 标记；无设备头；有 cache-control/pragma；oai-telemetry 为渲染采样数组",
+      "body": "hosted: 4 键；custom: 4 键（无 checkout_source / purchase_attempt_id / supports_saved_payment_link / checkout_appearance）"
+    }
+  },
+  "redacted": [
+    "cookie / authorization / openai-sentinel-token",
+    "会话号保留前缀、去掉正文（cs_live_[SESSION_ID] / oaics_[SESSION_ID]）",
+    "client_secret / customer_session_client_secret / publishable key / acct_ / cus_",
+    "CF-Ray / Date / NEL / Report-To"
+  ],
+  "dropped": [
+    "/api/auth/session",
+    "sentinel/req 挑战交换",
+    "CES 遥测上报",
+    "Stripe/AB 分析与静态资源"
+  ]
+}

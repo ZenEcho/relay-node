@@ -517,6 +517,7 @@ async function execute(
     transportAttemptAudit?: boolean;
     transportRetryAudit?: boolean;
     initialContext?: RuntimeContext;
+    clientMetadata?: Record<string, string>;
     checkoutReadResponse?: HttpOutput;
     authorizeFailures?: number;
     cdkPaymentCurrency?: string | null;
@@ -552,6 +553,7 @@ async function execute(
           : {}),
       }),
       customerSessionClientSecret: options.customerSession,
+      ...(options.clientMetadata ? { metadata: options.clientMetadata } : {}),
       ...(options.billingCountry
         ? { billingAddress: { state: 'WY', source: 'generated' } }
         : {}),
@@ -970,6 +972,9 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
     assert.equal(created.prefetch, false);
     assert.equal(created.supports_oaics_credit_modal, false);
     assert.match(created.purchase_attempt_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    // The create call never carries the checkout-view marker; the capture puts
+    // it on the session read instead.
+    assert.equal(create.headers?.['x-openai-codex-checkout-view'], undefined);
     assert.ok(!result.requests.some((request) => request.url.includes('/checkout_pricing_config/')));
     const taxes = result.requests.filter((request) => request.url.endsWith('/checkout/taxes'))
       .map((request) => JSON.parse(request.body!));
@@ -1028,9 +1033,16 @@ test('a missing initial credit tax currency can come from the original merchant 
     });
     assert.equal(result.finish.status, 'completed', result.finish.error);
     assert.equal(result.finish.context.checkout.currency, 'PHP');
-    assert.ok(result.requests.some((request) =>
+    const sessionRead = result.requests.find((request) =>
       new URL(request.url).pathname.endsWith('/openai_llc/' + result.finish.context.checkout.id),
-    ));
+    );
+    assert.ok(sessionRead, 'the credit flow reads the created session back');
+    // The session read is a "view" call whatever the mode is: markers on, the
+    // two cache headers off, and the checkout-view marker the captures show.
+    assert.equal(sessionRead!.headers?.['x-openai-codex-checkout-view'], '1');
+    assert.equal(sessionRead!.headers?.['originator'], 'Codex Browser');
+    assert.equal(sessionRead!.headers?.accept, '*/*');
+    assert.equal(sessionRead!.headers?.['cache-control'], undefined);
   }
 });
 
@@ -1234,38 +1246,56 @@ test('custom oaics flow requires Sentinel and forwards both token headers withou
   const result = await execute({ cdkPaymentCurrency: '-' });
   assert.equal(result.finish.status, 'completed', result.finish.error);
   const account = result.requests.find((r) => r.url.includes('/accounts/check/'))!;
-  assert.equal(account.headers?.['x-openai-target-route'], '/backend-api/accounts/check/{version}');
   const pricing = result.requests.find((r) => r.url.includes('/checkout_pricing_config/'))!;
-  assert.equal(
-    pricing.headers?.['x-openai-target-route'],
-    '/backend-api/checkout_pricing_config/configs/{country_code}',
-  );
+  // The capture's pre-checkout reads carry the web client's constant markers and
+  // no x-openai-target-* pair; those two belong to /api/auth/session only.
+  for (const read of [account, pricing]) {
+    assert.equal(read.headers?.['x-openai-target-route'], undefined);
+    assert.equal(read.headers?.['x-openai-target-path'], undefined);
+    assert.equal(read.headers?.['originator'], 'Codex Browser');
+    assert.equal(read.headers?.['x-openai-web-frontend'], 'codex_webview');
+    assert.equal(read.headers?.['oai-did'], result.assignment.context.environment.deviceId);
+    assert.equal(read.headers?.['oai-session-id'], undefined);
+  }
   assert.equal(pricing.headers?.['sec-fetch-mode'], 'cors');
   assert.equal(pricing.headers?.['openai-sentinel-token'], undefined);
   assert.equal(pricing.headers?.['openai-sentinel-so-token'], undefined);
   const checkout = result.requests.find((r) => r.url.endsWith('/payments/checkout'))!;
-  // The web-client checkout contract from chatgpt.com4.har: a create call
-  // without the purchase attempt id and web-view identity headers is answered
-  // by the merchant with the generic risk block.
+  // The web-client checkout contract from
+  // docs/captures/chatgpt-20261204-pricing-modal-plus.har (a real 200 create).
   const created = JSON.parse(checkout.body!);
-  assert.equal(created.checkout_ui_mode, 'custom');
+  // The reference create: eight keys, and no mode asked for — the merchant
+  // answers with one (docs/captures/create-reference-20261205.json).
+  assert.deepEqual(Object.keys(created).sort(), [
+    'billing_details', 'cancel_url', 'checkout_appearance', 'checkout_source',
+    'entry_point', 'plan_name', 'purchase_attempt_id', 'supports_saved_payment_link',
+  ]);
   assert.equal(created.checkout_source, 'chatgpt_web_merged');
   assert.equal(created.entry_point, 'all_plans_pricing_modal');
   assert.equal(created.supports_saved_payment_link, true);
   assert.equal(created.checkout_appearance, 'light');
-  assert.match(created.cancel_url, /^https:\/\/chatgpt\.com\/\?codex_upgrade_location=/);
+  assert.match(created.cancel_url, /codex_upgrade_location=sidebar\+profile&promo_campaign=plus-1-month-free#pricing$/);
   assert.match(created.purchase_attempt_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  assert.equal(created.checkout_ui_mode, undefined);
+  // The reference create carries the Codex web-view identity, both device
+  // headers and the account header, and none of the cache headers.
   assert.equal(checkout.headers?.accept, '*/*');
-  assert.equal(checkout.headers?.['x-openai-checkout-source'], 'chatgpt_web_merged');
-  assert.equal(checkout.headers?.['x-openai-web-frontend'], 'codex_webview');
-  assert.equal(checkout.headers?.['x-openai-codex-window-type'], 'browser');
-  assert.equal(checkout.headers?.['originator'], 'Codex Browser');
-  // [version, ms since navigation, four sample counters, ms] — a rendered view
-  // never sends the pre-paint stub [1,null].
-  assert.match(checkout.headers?.['oai-telemetry']!, /^[1,[0-9.]+,\d+,\d+,31,2,0,[0-9.]+\]$/);
-  assert.equal(checkout.headers?.priority, 'u=1, i');
+  for (const [name, value] of [
+    ['originator', 'Codex Browser'],
+    ['x-openai-web-frontend', 'codex_webview'],
+    ['x-openai-codex-window-type', 'browser'],
+    ['x-openai-rate-limit-join-workspace', '1'],
+    ['x-openai-rejoin-pro-cta', '1'],
+    ['x-openai-checkout-source', 'chatgpt_web_merged'],
+    ['oai-telemetry', '[1,null]'],
+  ] as const)
+    assert.equal(checkout.headers?.[name], value, name);
+  for (const name of ['cache-control', 'pragma', 'dnt', 'x-openai-codex-checkout-view'] as const)
+    assert.equal(checkout.headers?.[name], undefined, name);
+  // The device headers ride the create too; the reads repeat them.
   assert.equal(checkout.headers?.['oai-did'], result.assignment.context.environment.deviceId);
-  assert.equal(checkout.headers?.referer, 'https://chatgpt.com/');
+  // The reference create's referer is the pricing CTA it came from.
+  assert.match(checkout.headers?.referer!, /^https:\/\/chatgpt\.com\/\?cta_tab=personal&highlight_plan=plus&promo_campaign=plus-1-month-free$/);
   assert.equal(checkout.headers?.['oai-session-id'], undefined);
   assert.equal(checkout.headers?.['x-openai-target-path'], undefined);
   assert.ok(!checkout.headers?.['oai-web-deployment-attestation']);
@@ -1290,6 +1320,42 @@ test('custom oaics flow requires Sentinel and forwards both token headers withou
     result.commands.filter((c) => c.action === 'authorize' && c.body.action === 'merchant_confirm').length,
     1,
   );
+});
+
+test('the checkout write and the checkout read are two different contracts', async () => {
+  const plain = await execute({ cdkPaymentCurrency: '-' });
+  assert.equal(plain.finish.status, 'completed', plain.finish.error);
+  const write = plain.requests.find((r) => r.url.endsWith('/payments/checkout'))!;
+  // The create carries the web-view identity and the telemetry stub, and no
+  // cache headers; the account header rides it too.
+  assert.equal(write.headers?.accept, '*/*');
+  assert.equal(write.headers?.['originator'], 'Codex Browser');
+  assert.equal(write.headers?.['oai-device-id'], plain.assignment.context.environment.deviceId);
+  assert.equal(write.headers?.['chatgpt-account-id'], 'demo-account');
+  assert.equal(write.headers?.['oai-telemetry'], '[1,null]');
+  for (const name of ['cache-control', 'pragma', 'dnt'] as const)
+    assert.equal(write.headers?.[name], undefined, name);
+  // The create names no processor: the response owns it from then on.
+  assert.equal(JSON.parse(write.body!).processor_entity, undefined);
+
+  const client = await execute({
+    cdkPaymentCurrency: '-',
+    clientMetadata: { build: '20260810913b', attestation: 'attestation-fixture' },
+  });
+  assert.equal(client.finish.status, 'completed', client.finish.error);
+  const withClient = client.requests.find((r) => r.url.endsWith('/payments/checkout'))!;
+  // A real Codex client identity is additive: it does not change the write shape.
+  assert.equal(withClient.headers?.['oai-client-build-number'], '20260810913b');
+  assert.equal(withClient.headers?.['oai-web-deployment-attestation'], 'attestation-fixture');
+  assert.equal(withClient.headers?.['originator'], 'Codex Browser');
+
+  // The reads around the same run are "view" calls: markers on, cache headers off.
+  const read = plain.requests.find((r) => r.url.includes('/backend-api/accounts/check/'))!;
+  assert.equal(read.headers?.accept, '*/*');
+  assert.equal(read.headers?.['originator'], 'Codex Browser');
+  assert.equal(read.headers?.['x-openai-web-frontend'], 'codex_webview');
+  assert.equal(read.headers?.['oai-did'], plain.assignment.context.environment.deviceId);
+  assert.equal(read.headers?.['cache-control'], undefined);
 });
 
 test('each Sentinel grant is sent only to its matching write and never to reads or Stripe', async () => {
@@ -1618,9 +1684,10 @@ test('production without a Stripe provider creates one API token before the auth
   assert.equal(checkoutRequest.headers!['content-type'], 'application/json');
   assert.equal(checkoutRequest.headers!.origin, 'https://chatgpt.com');
   assert.equal(checkoutRequest.headers!['sec-fetch-site'], 'same-origin');
-  assert.equal(checkoutRequest.headers!['cache-control'], 'no-cache');
-  assert.equal(checkoutRequest.headers!.pragma, 'no-cache');
-  assert.equal(checkoutRequest.headers!.dnt, '1');
+  // The create carries the web-view markers and no cache headers.
+  assert.equal(checkoutRequest.headers!['cache-control'], undefined);
+  assert.equal(checkoutRequest.headers!.pragma, undefined);
+  assert.equal(checkoutRequest.headers!.dnt, undefined);
   assert.equal(checkoutRequest.headers!.originator, 'Codex Browser');
   const fields = new URLSearchParams(tokens[0].body);
   assert.equal(fields.get('payment_method_data[card][number]'), '4242424242424242');
@@ -2452,8 +2519,23 @@ test('hosted uses Stripe payment pages and merchant approval, records its type, 
   });
   assert.equal(result.finish.status, 'completed', result.finish.error);
   const checkout = result.requests.find((r) => r.url.endsWith('/payments/checkout'))!;
-  assert.equal(JSON.parse(checkout.body!).checkout_ui_mode, 'hosted');
-  assert.equal(JSON.parse(checkout.body!).processor_entity, undefined);
+  // The hosted create is the same reference body plus the mode it has to ask
+  // for, and it keeps the web-view headers (no cache headers).
+  const hostedBody = JSON.parse(checkout.body!);
+  assert.deepEqual(Object.keys(hostedBody).sort(), [
+    'billing_details', 'cancel_url', 'checkout_appearance', 'checkout_source',
+    'checkout_ui_mode', 'entry_point', 'plan_name', 'purchase_attempt_id',
+    'supports_saved_payment_link',
+  ]);
+  assert.equal(hostedBody.checkout_ui_mode, 'hosted');
+  assert.equal(hostedBody.cancel_url, 'https://chatgpt.com/#pricing');
+  assert.equal(hostedBody.checkout_source, 'chatgpt_web_merged');
+  assert.equal(hostedBody.processor_entity, undefined);
+  assert.equal(checkout.headers?.accept, '*/*');
+  assert.equal(checkout.headers?.['originator'], 'Codex Browser');
+  assert.equal(checkout.headers?.['x-openai-checkout-source'], 'chatgpt_web_merged');
+  for (const name of ['cache-control', 'pragma', 'dnt'] as const)
+    assert.equal(checkout.headers?.[name], undefined, name);
   assert.ok(!result.requests.some((r) => r.url.endsWith('/checkout/confirm')));
   assert.ok(!result.requests.some((r) => r.url.endsWith('/stripe_client_bootstrap')));
   const confirmed = result.requests.filter((r) => /\/payment_pages\/cs_live_[^/]+\/confirm$/.test(r.url));

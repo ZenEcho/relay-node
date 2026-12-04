@@ -1,0 +1,40 @@
+{
+  "capturedAt": "2026-12-04T15:48:39.108Z",
+  "capturedAtLocal": "2026-12-04 23:48 (Asia/Shanghai)",
+  "source": "DevTools 全量导出 download.devtools（88 MB）裁剪为 5 条建单相关请求",
+  "entryPoint": "https://chatgpt.com/?cta_tab=personal&highlight_plan=plus&promo_campaign=plus-1-month-free#pricing",
+  "account": "手工登录账号（未记录邮箱）",
+  "country": "PH",
+  "currency": "PHP",
+  "planName": "chatgptprolite",
+  "uiMode": "custom（响应 checkout_ui_mode 与 oaics_ 前缀一致）",
+  "result": "POST /backend-api/payments/checkout → 200，会话 open/unpaid（抓包止于建单）",
+  "client": "Edge 156 / macOS；UA Chrome/156.0.0.0 Edg/156.0.0.0",
+  "proves": [
+    "create 与 session read 都带 originator / x-openai-web-frontend / x-openai-codex-window-type / x-openai-checkout-source",
+    "x-openai-rate-limit-join-workspace 与 x-openai-rejoin-pro-cta 是常量，普通 pricing CTA 入口同样发送",
+    "oai-telemetry 在 create 上是 [1,null]",
+    "create 与 session read 都不带 cache-control / pragma / dnt",
+    "x-openai-codex-checkout-view 只出现在 session read（与旧抓包里的 view writes 一致）",
+    "create 请求体不含 checkout_ui_mode 与 processor_entity",
+    "create 只带主 proof（openai-sentinel-token），不带 openai-sentinel-so-token"
+  ],
+  "doesNotProve": [
+    "hosted 结账的请求形状（本次抓包只到 custom 建单）",
+    "taxes / update_tax_id / confirm / approve 的请求形状（本次抓包止于建单）",
+    "额度充值（credit modal）的形状"
+  ],
+  "redacted": [
+    "cookie / authorization / openai-sentinel-token / openai-sentinel-so-token",
+    "cuss_secret_*、client_secret、oaics_/cs_ 会话号、acct_/cus_ 账号号",
+    "CF-Ray / Date / NEL / Report-To 等 CDN 头"
+  ],
+  "dropped": [
+    "sentinel/req 挑战交换（每设备载荷，不含契约信息）",
+    "/api/auth/session",
+    "全部页面静态资源"
+  ],
+  "notes": [
+    "模式以会话前缀为准，不以响应 checkout_ui_mode 为准：对照 chatgpt-20261204-hosted-vs-custom.har，hosted 建单返回 cs_live_ 会话却写 checkout_ui_mode=custom"
+  ]
+}

@@ -89,13 +89,18 @@ const sentinelWrites: Record<string, SentinelFlow> = {
   '/backend-api/payments/checkout/confirm': 'checkout_session_approval',
   '/backend-api/payments/checkout/approve': 'checkout_session_approval',
 };
-// The merchant checkout API is a web-client contract. The reference capture
-// chatgpt.com4.har (2026-12-04, one manual Plus purchase from pricing modal to
-// paid) shows every payments route carrying the Codex web-view identity
-// headers and, at create time, a purchase attempt id, `checkout_source` and the
-// view's own telemetry; a create call without them is answered with the generic
-// risk block "Our systems have detected unusual activity. Please try again
-// later.". The paths below are exactly the routes that capture replays.
+// The merchant checkout API is a web-client contract, and the live captures in
+// docs/captures/ draw the line inside it: the create POST is a plain JSON call
+// (accept json, cache-control/pragma, the view telemetry, no frontend markers,
+// no device or account headers), while every read around it — the session GET,
+// accounts/check, the pricing config — carries the constant markers
+//   originator: Codex Browser · x-openai-web-frontend: codex_webview
+//   x-openai-codex-window-type: browser · x-openai-checkout-source
+//   x-openai-rate-limit-join-workspace: 1 · x-openai-rejoin-pro-cta: 1
+// plus both device headers and the account id. Those markers are constants, not
+// state: the captures entered from a plain pricing CTA and still sent the
+// rate-limit and rejoin markers. The paths below are exactly the routes the
+// captures replay.
 function webCheckoutPath(pathname: string) {
   return (
     pathname === '/backend-api/payments/checkout' ||
@@ -111,24 +116,19 @@ const checkoutViewWrites = new Set([
   '/backend-api/payments/checkout/confirm',
   '/backend-api/payments/checkout/approve',
 ]);
-// oai-telemetry only rides the writes the checkout view issues (create and
-// confirm). Its shape is [version, ms since navigation start, four sample
-// counters, ms again]; the constant `[1,null]` earlier lived here was a
-// pre-paint stub and no rendered checkout ever sends it.
-function oaiTelemetry() {
-  const ms = Math.round((140 + Math.random() * 80) * 10) / 10;
-  const sample = (base: number, spread: number) => base + Math.floor(Math.random() * spread);
-  return JSON.stringify([
-    1,
-    ms,
-    sample(8, 8),
-    sample(35, 35),
-    31,
-    2,
-    0,
-    Math.round((ms + sample(1, 4)) * 10) / 10,
-  ]);
-}
+// oai-telemetry rides the create as the pre-paint stub. The reference create
+// (docs/captures/create-reference-20261205.json, the request that returns 200)
+// sends exactly `[1,null]`, so that is what we send: a rendered-looking sample
+// sequence is the invention, not the stub.
+const OAI_TELEMETRY = '[1,null]';
+// The pricing CTA the reference came from. The merchant echoes it back in the
+// checkout view and in cancel_url, so both strings are part of what makes the
+// create look like a browser that walked in from the pricing modal.
+const PRICING_REFERER =
+  CHAT + '/?cta_tab=personal&highlight_plan=plus&promo_campaign=plus-1-month-free';
+const CUSTOM_CANCEL_URL =
+  CHAT +
+  '/?cta_tab=personal&highlight_plan=plus&codex_upgrade_location=sidebar+profile&promo_campaign=plus-1-month-free#pricing';
 const telemetryWrites = new Set([
   '/backend-api/payments/checkout',
   '/backend-api/payments/checkout/confirm',
@@ -600,25 +600,43 @@ export class ProtocolEngine {
   }
   private headers(path: string): Record<string, string> {
     const c = this.context;
+    // Accounts and pricing reads that the checkout flow performs: the capture
+    // shows the same web-client marker set the checkout writes carry.
+    const checkoutRead =
+      path.startsWith('/backend-api/accounts/check/') ||
+      path.startsWith('/backend-api/checkout_pricing_config/configs/');
     return {
-      accept: 'application/json',
+      accept: checkoutRead ? '*/*' : 'application/json',
       'content-type': 'application/json',
       origin: CHAT,
       referer: c.checkout
         ? CHAT + '/checkout/' + (c.checkout.processor_entity || 'openai_llc') + '/' + c.checkout.id
         : CHAT + '/',
       'oai-device-id': c.environment.deviceId,
-      'oai-session-id': c.environment.id,
+      ...(checkoutRead
+        ? // The capture's pre-checkout reads carry the web client's constant
+          // markers and the second device header; they send no oai-session-id
+          // and no x-openai-target-* pair (only /api/auth/session does).
+          {
+            'oai-did': c.environment.deviceId,
+            originator: 'Codex Browser',
+            priority: 'u=1, i',
+            'x-openai-codex-window-type': 'browser',
+            'x-openai-rate-limit-join-workspace': '1',
+            'x-openai-rejoin-pro-cta': '1',
+            'x-openai-web-frontend': 'codex_webview',
+          }
+        : {
+            'oai-session-id': c.environment.id,
+            'x-openai-target-path': path.split('?')[0],
+            'x-openai-target-route': path.startsWith('/backend-api/accounts/check/')
+              ? '/backend-api/accounts/check/{version}'
+              : path.split('?')[0],
+          }),
       'oai-language': 'en-US',
       'sec-fetch-site': 'same-origin',
       'sec-fetch-mode': 'cors',
       'sec-fetch-dest': 'empty',
-      'x-openai-target-path': path.split('?')[0],
-      'x-openai-target-route': path.startsWith('/backend-api/accounts/check/')
-        ? '/backend-api/accounts/check/{version}'
-        : path.startsWith('/backend-api/checkout_pricing_config/configs/')
-          ? '/backend-api/checkout_pricing_config/configs/{country_code}'
-          : path.split('?')[0],
       ...(c.session?.accessToken && !this.cookieOnlyAuth && path.split('?')[0] !== '/api/auth/session'
         ? { authorization: 'Bearer ' + c.session.accessToken }
         : {}),
@@ -628,48 +646,66 @@ export class ProtocolEngine {
       ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
     };
   }
-  // Checkout writes replay the browser capture instead of the generic
-  // backend-api header set: no oai-session-id / x-openai-target-* pair, plus
-  // the Codex web-view markers and telemetry the web client always sends.
+  // Checkout traffic replays the browser capture, and the capture draws a hard
+  // line between the write and the read (docs/captures/, four live captures):
+  //  · the create POST is a plain JSON call: accept json, cache-control/pragma,
+  //    the view telemetry, and none of the frontend markers, device headers or
+  //    account header (the sentinel proof carries the device);
+  //  · the session GET and the pre-checkout reads are "view" calls: accept */*,
+  //    the Codex frontend markers, both device headers, the account header, and
+  //    no cache headers.
   private checkoutHeaders(path: string, extra?: Record<string, string>): Record<string, string> {
     const c = this.context;
     const pathname = path.split('?')[0];
-    return {
-      accept: '*/*',
+    const write = telemetryWrites.has(pathname);
+    // The capture sends the checkout-view marker on the session read and on the
+    // view's own writes, never on the create call.
+    const checkoutView =
+      checkoutViewWrites.has(pathname) ||
+      (!write && pathname.startsWith('/backend-api/payments/checkout/'));
+    const shared: Record<string, string> = {
       'content-type': 'application/json',
       origin: CHAT,
-      // The merged web view keeps the checkout in a modal on the homepage and
-      // never rewrites the referer; only the hosted page navigates away.
+      // The reference create carries the pricing CTA it came from as referer;
+      // once a hosted page exists the browser navigates there instead.
       referer:
         c.checkoutMode === 'hosted' && c.checkout
           ? CHAT + '/checkout/' + (c.checkout.processor_entity || 'openai_llc') + '/' + c.checkout.id
-          : CHAT + '/',
-      'cache-control': 'no-cache',
-      pragma: 'no-cache',
-      dnt: '1',
-      originator: 'Codex Browser',
-      'oai-device-id': c.environment.deviceId,
-      'oai-did': c.environment.deviceId,
-      'oai-language': 'en-US',
+          : write
+            ? PRICING_REFERER
+            : CHAT + '/',
       priority: 'u=1, i',
       'sec-fetch-site': 'same-origin',
       'sec-fetch-mode': 'cors',
       'sec-fetch-dest': 'empty',
+      ...(c.session?.accessToken && !this.cookieOnlyAuth
+        ? { authorization: 'Bearer ' + c.session.accessToken }
+        : {}),
+      ...(c.metadata?.attestation ? { 'oai-web-deployment-attestation': c.metadata.attestation } : {}),
+      ...(c.metadata?.build ? { 'oai-client-build-number': c.metadata.build } : {}),
+      ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
+      ...extra,
+    };
+    // Both the create and the reads carry the Codex web-view identity; the
+    // create differs only in what it does NOT send (no cache headers, no view
+    // marker) and in the telemetry stub it adds.
+    return {
+      accept: '*/*',
+      // No cache-control / pragma / dnt on the create: the reference create has
+      // none of them, while the sentinel ping carries cache-control and pragma.
+      originator: 'Codex Browser',
+      'oai-device-id': c.environment.deviceId,
+      'oai-did': c.environment.deviceId,
+      'oai-language': 'en-US',
       'x-openai-checkout-source': 'chatgpt_web_merged',
       'x-openai-codex-window-type': 'browser',
       'x-openai-rate-limit-join-workspace': '1',
       'x-openai-rejoin-pro-cta': '1',
       'x-openai-web-frontend': 'codex_webview',
-      ...(checkoutViewWrites.has(pathname) ? { 'x-openai-codex-checkout-view': '1' } : {}),
-      ...(telemetryWrites.has(pathname) ? { 'oai-telemetry': oaiTelemetry() } : {}),
-      ...(c.session?.accessToken && !this.cookieOnlyAuth
-        ? { authorization: 'Bearer ' + c.session.accessToken }
-        : {}),
+      ...(checkoutView ? { 'x-openai-codex-checkout-view': '1' } : {}),
+      ...(write ? { 'oai-telemetry': OAI_TELEMETRY } : {}),
+      ...shared,
       ...(c.accountId ? { 'chatgpt-account-id': c.accountId } : {}),
-      ...(c.metadata?.attestation ? { 'oai-web-deployment-attestation': c.metadata.attestation } : {}),
-      ...(c.metadata?.build ? { 'oai-client-build-number': c.metadata.build } : {}),
-      ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
-      ...extra,
     };
   }
   private async chat(name: string, path: string, body?: any, extra?: Record<string, string>) {
@@ -751,7 +787,6 @@ export class ProtocolEngine {
           referer: CHAT + '/',
           'cache-control': 'no-cache',
           pragma: 'no-cache',
-          dnt: '1',
           priority: 'u=1, i',
           'sec-fetch-site': 'same-origin',
           'sec-fetch-mode': 'cors',
@@ -770,10 +805,42 @@ export class ProtocolEngine {
     }
   }
   private async createCheckout(requested: CheckoutMode, currency: string | undefined, quantity?: number) {
-    const body = (mode: CheckoutMode) => quantity !== undefined ? {
-      // The credit modal's own create call (chatgpt.com.har, 2026-12-03) is the
-      // same web-client contract as the pricing modal's, with the credit payload
-      // in place of a plan name.
+    // Two real surfaces, two shapes, and the node replays one or the other —
+    // never a mix of both:
+    //  · custom = the pricing modal's create
+    //    (docs/captures/chatgpt-20261204-pricing-modal-plus.har, 200)
+    //  · hosted = the settings upgrade panel's create
+    //    (docs/captures/chatgpt-20261204-hosted-vs-custom.har, 200): four keys,
+    //    no attempt id, no checkout source, the merchant fills in the rest.
+    // Computed per call: the credit plan has no price-plan name, and asking for
+    // one outside the plan branch throws.
+    const billing = () => ({ country: this.context.environment.country, currency });
+    const planName = () => paymentPlan(this.assignment.run.workflow.plan).planName;
+    // The reference create (docs/captures/create-reference-20261205.json, 200):
+    // the checkout source it came from, the pricing entry point, the attempt id
+    // and the appearance all ride along. The custom create asks for no mode —
+    // the merchant answers with one; the hosted create has to ask.
+    const customCheckout = () => ({
+      plan_name: planName(),
+      checkout_source: 'chatgpt_web_merged',
+      entry_point: 'all_plans_pricing_modal',
+      billing_details: billing(),
+      supports_saved_payment_link: true,
+      checkout_appearance: 'light',
+      cancel_url: CUSTOM_CANCEL_URL,
+      purchase_attempt_id: randomUUID(),
+    });
+    const hostedCheckout = () => ({
+      ...customCheckout(),
+      checkout_ui_mode: 'hosted' as const,
+      cancel_url: CHAT + '/#pricing',
+    });
+    // The credit modal's own create call (chatgpt.com.har, 2026-12-03) is the
+    // same web-client contract as the pricing modal's, with the credit payload
+    // in place of a plan name. It carries no processor_entity either: the
+    // response's processor_entity is what this run uses from then on (referer,
+    // hosted page, credit binding).
+    const creditCheckout = (mode: CheckoutMode) => ({
       supports_saved_payment_link: true,
       checkout_ui_mode: mode,
       entry_point: 'codex_credit_purchase_modal',
@@ -790,24 +857,9 @@ export class ProtocolEngine {
       purchase_attempt_id: randomUUID(),
       prefetch: false,
       supports_oaics_credit_modal: false,
-    } : {
-      plan_name: paymentPlan(this.assignment.run.workflow.plan).planName,
-      // The web client always sends the checkout source it came from and a
-      // per-attempt id; both are part of the merchant's checkout contract.
-      checkout_source: 'chatgpt_web_merged',
-      entry_point: 'all_plans_pricing_modal',
-      billing_details: { country: this.context.environment.country, currency },
-      supports_saved_payment_link: true,
-      checkout_appearance: 'light',
-      ...(mode === 'hosted'
-        ? { checkout_ui_mode: 'hosted', cancel_url: CHAT + '/#pricing' }
-        : {
-            checkout_ui_mode: 'custom',
-            processor_entity: 'openai_llc',
-            cancel_url: CHAT + '/?codex_upgrade_location=Upper+right+settings+menu#pricing',
-          }),
-      purchase_attempt_id: randomUUID(),
-    };
+    });
+    const body = (mode: CheckoutMode) =>
+      quantity !== undefined ? creditCheckout(mode) : mode === 'hosted' ? hostedCheckout() : customCheckout();
     let result: any;
     let attempted: CheckoutMode = requested;
     try {
