@@ -54,17 +54,12 @@ class Reader {
 }
 
 async function tunnel(proxy: URL, host: string, port: number, active: Set<Socket>) {
-  const socket =
-    proxy.protocol === 'https:'
-      ? tlsConnect({
-          host: proxy.hostname,
-          port: Number(proxy.port || 443),
-          servername: proxy.hostname,
-        })
-      : connect({
-          host: proxy.hostname,
-          port: Number(proxy.port || (proxy.protocol.startsWith('socks') ? 1080 : 80)),
-        });
+  const secureProxy = proxy.protocol === 'https:';
+  const defaultPort = secureProxy ? 443 : proxy.protocol.startsWith('socks') ? 1080 : 80;
+  const connection = { host: proxy.hostname, port: Number(proxy.port || defaultPort), family: 4 };
+  const socket = secureProxy
+    ? tlsConnect({ ...connection, servername: proxy.hostname })
+    : connect(connection);
   active.add(socket);
   socket.on('close', () => active.delete(socket));
   socket.on('error', () => {});
@@ -72,7 +67,7 @@ async function tunnel(proxy: URL, host: string, port: number, active: Set<Socket
   const reader = new Reader(socket);
   try {
     await new Promise<void>((resolve, reject) => {
-      socket.once(proxy.protocol === 'https:' ? 'secureConnect' : 'connect', resolve);
+      socket.once(secureProxy ? 'secureConnect' : 'connect', resolve);
       socket.once('error', reject);
     });
     const username = decodeURIComponent(proxy.username),
@@ -107,7 +102,7 @@ async function tunnel(proxy: URL, host: string, port: number, active: Set<Socket
       else throw new Error('SOCKS5 响应无效');
       await reader.take(2);
     } else {
-      const destination = (host.includes(':') ? '[' + host + ']' : host) + ':' + port;
+      const destination = host + ':' + port;
       socket.write(
         'CONNECT ' +
           destination +
@@ -146,6 +141,7 @@ export async function startSdkProxy(proxyValue: string) {
     (proxy.pathname && proxy.pathname !== '/')
   )
     throw new Error('本单 SDK 代理地址无效');
+  if (proxy.hostname.startsWith('[')) throw new Error('本单 SDK 代理网关仅支持 IPv4');
   const username = randomBytes(16).toString('hex'),
     password = randomBytes(24).toString('hex');
   const expected = Buffer.from(
@@ -172,10 +168,11 @@ export async function startSdkProxy(proxyValue: string) {
     void (async () => {
       const destination = new URL('http://' + request.url);
       const port = Number(destination.port || 80),
-        host = destination.hostname.replace(/^\[|\]$/g, '');
+        host = destination.hostname;
       if (
         destination.username ||
         destination.password ||
+        host.startsWith('[') ||
         !Number.isInteger(port) ||
         port < 1 ||
         port > 65535 ||

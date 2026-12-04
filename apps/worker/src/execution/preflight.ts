@@ -1,3 +1,4 @@
+import { isIPv6 } from 'node:net';
 import { observeEgress } from '../../../../packages/runtime/src/egress.js';
 import { digest } from '../../../../packages/runtime/src/security.js';
 import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
@@ -10,12 +11,19 @@ import {
   hasUsableAccessToken,
   accessTokenRemainingSeconds,
   rejectedSessionRefresh,
+  stampLatestSession,
 } from './session-refresh.js';
 import type { ExecutionServices } from './services.js';
 import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
 import { bindCreditAccount } from './credit-checkout.js';
 
 const CHECKOUT_PATH = '/backend-api/payments/checkout';
+// accessToken 有 10 天寿命，而 refresh token 是一次性轮换的：同一份登录只要还有
+// 浏览器 / 插件 / CDK 在续期，谁后刷新谁赢，节点主动刷新只会把自己手上那份提前
+// 作废（线上实证 2026-12-04 订单 4d64a8e2：订单提交前 31 秒别处刚续期，节点 37 秒
+// 后的强制刷新被 RefreshAccessTokenError 顶掉，随后建单 401 token_revoked）。
+// 因此只有令牌真的要到期时节点才续期；其余情况交给 401 token_expired 的反应式刷新。
+const FORCED_REFRESH_MIN_REMAINING_SECONDS = 24 * 60 * 60;
 
 // 建单前总是尝试刷新一次 Session：刷新成功就用刷新回来的会话（保证拿的是最新的
 // accessToken 与轮换后的 Cookie），刷新失败就沿用提交过来的 Session，不在这里判
@@ -117,12 +125,46 @@ async function refreshCheckoutSession(services: ExecutionServices) {
   context.session = { ...session, accessToken };
   context.accountId ||= accountId;
   context.userId ||= userId;
+  // 轮换后的令牌与 Cookie 立刻落盘：本单后面即使失败，控制台也能把新一代 Session
+  // 随失败回传后台，下一单不会再拿提交上来的旧快照去撞已作废的 refresh token。
+  stampLatestSession(context);
+  await services.checkpoint(context.phase || 'subscription_check');
+}
+
+// 充值没有"查询原账号订阅"这一步：死会话会一路拖到建单写请求才暴露，Sentinel
+// 授权已经用掉，错误还落在 checkout 上。建单前先做一次受保护的账号读取，把失败
+// 提前到会话核验阶段，并顺手钉住本单 accountId。
+async function verifyCreditSession(services: ExecutionServices) {
+  const { context, assignment } = services;
+  if (assignment.demo) return;
+  const info = await services.chat(
+    '建单前核验本单账号',
+    '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
+  );
+  const accounts = Object.values((info?.accounts || {}) as Record<string, any>);
+  const expectedAccountId =
+    context.accountId || context.session?.account?.id || context.session?.account?.account_id;
+  const selected = expectedAccountId
+    ? accounts.find((entry) => (entry?.account?.account_id || entry?.account?.id) === expectedAccountId)
+    : accounts.length === 1
+      ? accounts[0]
+      : undefined;
+  const accountId = selected?.account?.account_id || selected?.account?.id;
+  if (!accountId) throw new Error('建单前核验未返回本单原账号');
+  verifySessionIdentity(context, {
+    accessToken: context.session?.accessToken,
+    account: selected.account,
+    user: info.user,
+  });
+  context.accountId ||= accountId;
+  context.userId ||= info.user?.id;
 }
 
 export async function sampleExecutionEgress(services: ExecutionServices, required = false) {
   const { context, assignment } = services;
   const { environment } = context;
   const proxied = environment.networkMode === 'proxy' || !!environment.proxyUrl;
+  const previousIPv6ProxyExit = proxied && isIPv6(context.exitIp || '');
   const simulated = assignment.demo === true;
   const request = {
     environmentId: environment.id,
@@ -142,13 +184,12 @@ export async function sampleExecutionEgress(services: ExecutionServices, require
     }
   };
   try {
-    // The two traces race on separate transports so a blocked endpoint cannot
-    // add its timeout to the order; the first confirmed exit wins.
     result = await observeEgress(
       asProbe((input) =>
         services.request(proxied ? '检查本单代理出口' : '检查执行节点本机出口', input),
       ),
       services.probeRequest ? asProbe((input) => services.probeRequest!(input)) : undefined,
+      { preferPrimary: proxied },
     );
   } catch (error) {
     throwIfExecutionAborted(services.signal);
@@ -162,7 +203,8 @@ export async function sampleExecutionEgress(services: ExecutionServices, require
       response: { observed: false, checkedAt: new Date().toISOString(), simulated },
       error: '无法确认本次执行的网络出口',
     });
-    if (required) throw error;
+    if (previousIPv6ProxyExit) context.proxyVerified = false;
+    if (required || previousIPv6ProxyExit) throw error;
     return;
   }
   const previousFingerprint = context.exitFingerprint;
@@ -170,8 +212,9 @@ export async function sampleExecutionEgress(services: ExecutionServices, require
   context.exitCountry = result.country;
   context.exitFingerprint = digest(result.ip).slice(0, 12);
   context.exitProbe = { observedAt: new Date().toISOString(), source: result.source, simulated };
-  const verified = !proxied || result.country === environment.country;
-  if (required) context.proxyVerified = verified;
+  const ipv6ProxyExit = proxied && isIPv6(result.ip);
+  const verified = !proxied || (!ipv6ProxyExit && result.country === environment.country);
+  if (required || previousIPv6ProxyExit || ipv6ProxyExit) context.proxyVerified = verified;
   await services.log({
     name: '记录本单网络出口',
     status: verified ? 'succeeded' : 'failed',
@@ -185,12 +228,17 @@ export async function sampleExecutionEgress(services: ExecutionServices, require
       requestedCountry: environment.country,
       verified,
       networkMode: request.networkMode,
+      ...(ipv6ProxyExit ? { ipVersion: 6 } : {}),
       ...(previousFingerprint !== undefined
         ? { exitChanged: previousFingerprint !== context.exitFingerprint }
         : {}),
     },
   });
-  if (required && !verified)
+  if (ipv6ProxyExit)
+    throw Object.assign(new Error('代理出口使用 IPv6，必须使用 IPv4 出口'), {
+      code: 'PROXY_IPV6_EXIT',
+    });
+  if ((required || previousIPv6ProxyExit) && !verified)
     throw Object.assign(
       new Error(
         `代理出口国家与订单地区不匹配：期望 ${environment.country}，实际 ${result.country}`,
@@ -204,11 +252,17 @@ export async function preflightExecution(services: ExecutionServices) {
   const required = !services.context.proxyVerified;
   if (required) services.setStage('proxy_check');
   await sampleExecutionEgress(services, required);
-  const forceSessionRefresh =
+  const remainingSeconds = accessTokenRemainingSeconds(services.context.session);
+  const sessionTokenHealthy =
+    remainingSeconds !== undefined && remainingSeconds > FORCED_REFRESH_MIN_REMAINING_SECONDS;
+  const refreshCandidate =
     services.assignment.paymentEnabled &&
     !services.assignment.demo &&
     !services.context.checkout &&
     hasChatgptSessionCookie(services.context.environment.cookies);
+  // 令牌还够用时不要主动续期：refresh token 一次性轮换，节点去抢只会把自己那份
+  // 换死。留下 skip 事件，日志里能看出这单为什么没有强制刷新。
+  const forceSessionRefresh = refreshCandidate && !sessionTokenHealthy;
   if (forceSessionRefresh) {
     // A forced refresh is an account check; attribute its failure there.
     services.setStage('subscription_check');
@@ -222,6 +276,17 @@ export async function preflightExecution(services: ExecutionServices) {
     verifySessionIdentity(services.context, refreshed);
     services.context.session = refreshed;
   }
+  if (refreshCandidate && !forceSessionRefresh)
+    await services.log({
+      name: '建单前跳过强制刷新 · 令牌仍有效',
+      status: 'succeeded',
+      category: 'event',
+      response: {
+        accessTokenRemainingSeconds: remainingSeconds,
+        thresholdSeconds: FORCED_REFRESH_MIN_REMAINING_SECONDS,
+        message: '提交的 accessToken 仍够用，不再重复续期；过期或被吊销时由 401 恢复路径刷新',
+      },
+    });
   const { context, assignment } = services;
   const credits = isCreditPaymentPlan(assignment.run.workflow.plan);
   if (credits) bindCreditAccount(context, assignment.demo);
@@ -245,7 +310,11 @@ export async function preflightExecution(services: ExecutionServices) {
       });
   } else bindBillingEmail(services.context, 'chatgpt');
   services.assignment.billing = services.context.billing || undefined;
-  if (credits) return false;
+  if (credits) {
+    // 受保护的账号读取排在 Sentinel 授权与建单之前：会话死在这里，而不是死在付款路径上。
+    await verifyCreditSession(services);
+    return false;
+  }
   if (
     forceSessionRefresh ||
     !context.originalSubscription ||

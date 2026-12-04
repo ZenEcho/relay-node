@@ -10,9 +10,10 @@ const now = () => Math.floor(Date.now() / 1000);
 const jwt = (iat: number, exp: number) =>
   'fixture.' + Buffer.from(JSON.stringify({ iat, exp })).toString('base64url') + '.signature';
 
-// 建单前总是强制刷新一次：成功用刷新回来的会话，失败沿用提交的会话，都不在这里判死。
+// 令牌快到期时建单前才强制刷新一次：成功用刷新回来的会话，失败沿用提交的会话，
+// 都不在这里判死；令牌还够用时不重复续期（见 protocol 里的 skip 用例）。
 function fixture(refresh: 'ok' | 'rejected' | 'http' | 'foreign' | 'expired' = 'rejected') {
-  const submittedToken = jwt(now() - 3600, now() + 5 * 86400);
+  const submittedToken = jwt(now() - 3600, now() + 3600);
   const account = { id: 'acct' };
   const user = { id: 'user', email: 'fixture@example.invalid' };
   const context: any = {
@@ -78,6 +79,28 @@ test('a successful forced refresh replaces the submitted Session', async () => {
   assert.equal(f.context.session.accessToken, f.refreshedToken);
   assert.equal(f.context.session.sessionToken, 'rotated');
   assert.ok(!f.logs.some((entry) => entry.name.includes('沿用提交的 Session')));
+  // 轮换结果立刻落盘：本单后面即使失败，控制台也能把新一代 Session 回传后台。
+  assert.deepEqual(f.checkpoints, ['subscription_check', 'subscription_ready']);
+  const rotated = JSON.parse(f.context.latestSession);
+  assert.equal(rotated.accessToken, f.refreshedToken);
+  assert.equal(rotated.sessionToken, 'rotated');
+  assert.deepEqual(
+    rotated.cookies.map((cookie: any) => cookie.name),
+    ['__Secure-next-auth.session-token'],
+  );
+});
+
+test('a still-healthy accessToken is not rotated again before checkout', async () => {
+  const f = fixture('ok');
+  const healthy = jwt(now() - 600, now() + 5 * 86400);
+  f.context.session = { ...f.context.session, accessToken: healthy };
+  await preflightExecution(f.services);
+  assert.equal(f.paths.filter((path) => path.includes('refresh=true')).length, 0);
+  assert.equal(f.context.session.accessToken, healthy);
+  assert.equal(f.context.latestSession, undefined);
+  const skipped = f.logs.find((entry) => entry.name === '建单前跳过强制刷新 · 令牌仍有效');
+  assert.ok(skipped, '令牌还够用时应当记一条跳过续期的事件');
+  assert.equal(skipped.response.thresholdSeconds, 24 * 60 * 60);
   assert.deepEqual(f.checkpoints, ['subscription_ready']);
 });
 
@@ -91,6 +114,8 @@ test('a rejected forced refresh falls back to the submitted Session instead of f
   assert.ok(fallback, '刷新失败应当记一条沿用提交会话的事件');
   assert.match(fallback.response.reason, /RefreshAccessTokenError/);
   assert.deepEqual(f.checkpoints, ['subscription_ready']);
+  // 刷新被拒不是轮换：不能把提交上来的旧快照当成"最新 Session"回传。
+  assert.equal(f.context.latestSession, undefined);
 });
 
 for (const [name, refresh, expected] of [

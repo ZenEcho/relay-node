@@ -163,6 +163,85 @@ func TestHTTPSProxyCertificateVerificationRemainsEnabled(t *testing.T) {
 	}
 }
 
+func TestObservedClientRejectsIPv6ProxyLiterals(t *testing.T) {
+	for _, proxyURL := range []string{
+		"http://[::1]:8080",
+		"https://[::ffff:127.0.0.1]:8443",
+		"socks5://[fe80::1%25en0]:1080",
+	} {
+		_, _, err := newObservedClient("chrome_146", proxyURL)
+		if !errors.Is(err, errProxyIPv6Unsupported) || transportErrorCode(err) != "PROXY_IPV6_UNSUPPORTED" {
+			t.Fatalf("IPv6 proxy literal %q should be rejected during initialization, got %v", proxyURL, err)
+		}
+	}
+}
+
+func TestObservedProxyRejectsIPv6TargetBeforeConnect(t *testing.T) {
+	var proxyRequests atomic.Int32
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyRequests.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer gateway.Close()
+	client, _, err := newObservedClient("chrome_146", gateway.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.CloseIdleConnections()
+	for _, target := range []string{"https://[::1]/", "https://[::ffff:127.0.0.1]/"} {
+		_, err := client.Get(target)
+		if !errors.Is(err, errProxyIPv6Unsupported) || proxyRequests.Load() != 0 {
+			t.Fatalf("IPv6 target %q should never reach the proxy, got %v", target, err)
+		}
+	}
+}
+
+func TestObservedProxyDoesNotDialIPv6FromDualStackHostname(t *testing.T) {
+	addresses, err := net.LookupIP("localhost")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hasIPv4, hasIPv6 bool
+	for _, address := range addresses {
+		if address.To4() != nil {
+			hasIPv4 = true
+		} else if address.Equal(net.IPv6loopback) {
+			hasIPv6 = true
+		}
+	}
+	if !hasIPv4 || !hasIPv6 {
+		t.Skip("localhost lacks dual-stack addresses")
+	}
+	listener, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	defer listener.Close()
+	var accepted atomic.Int32
+	go func() {
+		for {
+			connection, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted.Add(1)
+			_ = connection.Close()
+		}
+	}()
+	_, port, err := net.SplitHostPort(listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, scheme := range []string{"http", "https", "socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			_, diagnostic := failedRequest(t, scheme+"://localhost:"+port, time.Second*2)
+			if diagnostic.DialCompleted || accepted.Load() != 0 {
+				t.Fatalf("proxy must never connect to the IPv6 gateway: %+v", diagnostic)
+			}
+		})
+	}
+}
+
 func TestObservedSocksDialerPreservesHandshakeFailure(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -187,7 +266,8 @@ func TestObservedSocksDialerPreservesHandshakeFailure(t *testing.T) {
 		}
 		_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
 	}()
-	err, diagnostic := failedRequest(t, "socks5://user:secret@"+listener.Addr().String(), 2*time.Second)
+	gateway := strings.Replace(listener.Addr().String(), "127.0.0.1", "localhost", 1)
+	err, diagnostic := failedRequest(t, "socks5://user:secret@"+gateway, 2*time.Second)
 	if transportErrorCode(err) != "PROXY_SOCKS_HTTP_RESPONSE" || diagnostic.Reason != "protocol" || diagnostic.Phase != "connect" || diagnostic.DialCompleted || diagnostic.RequestWritten {
 		t.Fatalf("unexpected SOCKS negotiation diagnostic: %+v", diagnostic)
 	}

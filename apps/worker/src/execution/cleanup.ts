@@ -1,6 +1,7 @@
 import { trace } from '../../../../packages/runtime/src/audit.js';
 import { redact } from '../../../../packages/rules/src/privacy.js';
 import { verifySessionIdentity } from './credentials.js';
+import { stampLatestSession } from './session-refresh.js';
 import type { ExecutionServices } from './services.js';
 import { cancelSubscriptionRenewal } from './subscription-renewal.js';
 import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
@@ -130,14 +131,7 @@ export async function cleanupExecution(services: ExecutionServices) {
           throw new Error('刷新后的认证属于其他用户');
         if (services.context.userId && !refreshed.user?.id && !accountInfo.user?.id)
           throw new Error('刷新后的认证无法核验原用户');
-        if (config.refresh)
-          services.context.latestSession = JSON.stringify({
-            ...refreshed,
-            account: refreshed.account || { id: services.context.accountId },
-            cookies: services.context.environment.cookies.filter((c) =>
-              /(?:^|\.)chatgpt\.com$/.test(c.domain),
-            ),
-          });
+        if (config.refresh) stampLatestSession(services.context);
         sessionReady = true;
         if (config.refresh) cleanup.refresh = { status: 'succeeded' };
         // Persist rotated credentials before a later cancellation/invoice can fail.

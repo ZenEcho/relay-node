@@ -268,6 +268,59 @@ test('every checkout refreshes once and adopts the refreshed Session', async () 
   assert.equal(result.finish.context.session.accessToken, refreshedLoginSession.access_token);
 });
 
+test('a credential token with more than a day left is not rotated again before checkout', async () => {
+  const iat = Math.floor(Date.now() / 1000);
+  const healthyToken =
+    'fixture.' +
+    Buffer.from(JSON.stringify({ iat, exp: iat + 5 * 86400 })).toString('base64url') +
+    '.signature';
+  const result = await execute({
+    demo: false,
+    authorizer: boundAuthorizer,
+    credentialAccessToken: healthyToken,
+    credentialUserEmail: 'saved@example.invalid',
+    hasLoginSession: true,
+    refreshResponse: { status: 200, data: refreshedLoginSession },
+  });
+  assert.equal(result.finish.status, 'completed', result.finish.error);
+  assert.equal(
+    result.requests.filter((request) => new URL(request.url).searchParams.get('refresh') === 'true')
+      .length,
+    0,
+    '令牌仍有效时不得主动续期，否则会把别处还在用的 refresh token 换掉',
+  );
+  const checkout = result.requests.find((request) => request.url.endsWith('/payments/checkout'))!;
+  assert.equal(checkout.headers?.authorization, 'Bearer ' + healthyToken);
+  assert.equal(result.finish.context.session.accessToken, healthyToken);
+  assert.equal(result.finish.context.latestSession, undefined);
+  assert.ok(
+    result.commands.some(
+      (c) => c.action === 'step' && c.body.step.name === '建单前跳过强制刷新 · 令牌仍有效',
+    ),
+  );
+});
+
+test('a successful pre-checkout rotation is stamped as the latest Session and checkpointed', async () => {
+  const result = await execute({
+    demo: false,
+    authorizer: boundAuthorizer,
+    credentialUserEmail: 'saved@example.invalid',
+    hasLoginSession: true,
+    refreshResponse: { status: 200, data: refreshedLoginSession },
+  });
+  assert.equal(result.finish.status, 'completed', result.finish.error);
+  const rotation = result.commands.find(
+    (command) => command.action === 'checkpoint' && command.body.stage === 'subscription_check',
+  );
+  assert.ok(rotation, '轮换后必须先把新一代 Session 落盘，失败时控制台才能回传');
+  const latest = JSON.parse(rotation.body.context.latestSession);
+  assert.equal(latest.accessToken, refreshedLoginSession.access_token);
+  assert.equal(latest.sessionToken, refreshedLoginSession.sessionToken);
+  assert.ok(
+    latest.cookies.some((cookie: any) => cookie.name === '__Secure-next-auth.session-token'),
+  );
+});
+
 for (const [name, refreshResponse] of [
   ['an upstream refusal', { status: 403, data: { detail: 'Session request refused' } }],
   ['an empty response', { status: 200, data: {} }],
@@ -919,7 +972,12 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
     const context = result.commands[quote].body.context;
     assert.equal(context.snapshot.currency, 'clp');
     assert.equal(context.snapshot.id, context.checkout.id);
-    assert.ok(!result.requests.some((request) => /\/accounts\/check\/|\/subscriptions|\/checkout_session$/.test(request.url)));
+    // 充值不走订阅查询，但建单前必须先做一次受保护的账号读取：死会话要死在
+    // Sentinel 授权之前，而不是死在付款路径上。
+    const sessionProof = result.requests.findIndex((request) => request.url.includes('/accounts/check/'));
+    assert.ok(sessionProof >= 0);
+    assert.ok(sessionProof < result.requests.findIndex((request) => request.url.endsWith('/payments/checkout')));
+    assert.ok(!result.requests.some((request) => /\/subscriptions|\/checkout_session$/.test(request.url)));
     assert.ok(!result.commands.some((c) => c.action === 'authorize' && c.body.action === 'registration'));
     assert.equal(result.finish.context.cleanup.cancel.status, 'skipped');
 
@@ -1015,6 +1073,22 @@ test('bad credit quantity, conflicting identity and subscription checkout fail b
     assert.match(result.finish.error, error);
     assert.ok(!result.commands.some((command) => ['card', 'authorize'].includes(command.action)));
   }
+});
+
+test('a revoked credit Session fails at the pre-checkout proof before Sentinel or card allocation', async () => {
+  const result = await execute({
+    ...creditWorkflow,
+    accountResponse: () => ({ status: 401, data: { error: { code: 'token_revoked' } } }),
+  });
+  assert.equal(result.finish.status, 'failed');
+  assert.match(result.finish.error, /Session 已失效/);
+  assert.equal(result.finish.failureRetryable, false);
+  assert.ok(
+    result.commands.some((c) => c.action === 'step' && c.body.step.name === '建单前核验本单账号'),
+    '充值建单前必须先做一次受保护的账号读取',
+  );
+  assert.ok(!result.requests.some((request) => request.url.endsWith('/payments/checkout')));
+  assert.ok(!result.commands.some((command) => ['card', 'authorize'].includes(command.action)));
 });
 
 test('a setup-only credit response remains uncertain without confirming another payment', async () => {

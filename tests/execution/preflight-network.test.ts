@@ -126,6 +126,58 @@ test('resumed verified exits are sampled even when the fingerprint and proxy sta
   assert.equal(f.context.environment.proxyUrl, originalProxy);
 });
 
+test('a previously verified proxy is blocked when its exit changes to IPv6', async () => {
+  const f = fixture(true);
+  f.services.request = async () => ({
+    status: 200,
+    data: null,
+    body: 'h=chatgpt.com\nip=2001:db8::42\nloc=PH\n',
+  });
+  f.services.chat = async () => assert.fail('must stop before account or checkout requests');
+  await assert.rejects(preflightExecution(f.services), { code: 'PROXY_IPV6_EXIT' });
+  assert.equal(f.context.proxyVerified, false);
+  assert.equal((f.logs[0] as any).status, 'failed');
+  assert.equal((f.logs[0] as any).response.ipVersion, 6);
+  assert.equal(JSON.stringify(f.logs).includes('2001:db8::42'), false);
+});
+
+test('a faster IPv4 fallback cannot override the merchant proxy IPv6 exit', async () => {
+  const f = fixture();
+  const merchant = Promise.withResolvers<Awaited<ReturnType<ExecutionServices['request']>>>();
+  f.services.request = () => merchant.promise;
+  f.services.probeRequest = async () => {
+    setImmediate(() => merchant.resolve({
+      status: 200, headers: {}, data: null, body: 'h=chatgpt.com\nip=2001:db8::42\nloc=PH\n',
+    }));
+    return {
+      status: 200, headers: {}, data: null, body: 'h=www.cloudflare.com\nip=203.0.113.42\nloc=PH\n',
+    };
+  };
+  await assert.rejects(sampleExecutionEgress(f.services, true), { code: 'PROXY_IPV6_EXIT' });
+  assert.equal((f.logs[0] as any).response.source, 'chatgpt.com');
+});
+
+test('a saved IPv6 proxy exit requires a successful new check before resuming', async () => {
+  const f = fixture(true);
+  f.context.exitIp = '2001:db8::42';
+  f.services.request = async () => { throw new Error('no trace response'); };
+  await assert.rejects(preflightExecution(f.services), /no trace response/);
+  assert.equal(f.context.proxyVerified, false);
+});
+
+test('a direct execution can still use an IPv6 exit', async () => {
+  const f = fixture();
+  f.context.environment = createEnvironment('PH', '');
+  f.services.request = async () => ({
+    status: 200,
+    data: null,
+    body: 'h=chatgpt.com\nip=2001:db8::42\nloc=PH\n',
+  });
+  await preflightExecution(f.services);
+  assert.equal(f.context.proxyVerified, true);
+  assert.equal(f.context.exitIp, '2001:db8::42');
+});
+
 test('a fresh fallback probe reports a changed exit and failed diagnostics discard stale observations', async () => {
   const f = fixture(true);
   await sampleExecutionEgress(f.services);

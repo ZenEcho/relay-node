@@ -67,17 +67,19 @@ function unavailable(cause: unknown) {
   );
 }
 
-/** Sequential fallback for callers with a single transport (e.g. proxy tests). */
-async function sequential(request: EgressRequest): Promise<EgressObservation> {
+async function primaryOrFallback(
+  primary: Promise<EgressObservation>,
+  fallback: () => Promise<EgressObservation>,
+): Promise<EgressObservation> {
   let primaryError: unknown;
   try {
-    return await probe(request, probes[0]);
+    return await primary;
   } catch (error) {
     if (fatal(error)) throw error;
     primaryError = error;
   }
   try {
-    return await probe(request, probes[1]);
+    return await fallback();
   } catch (error) {
     if (fatal(error)) throw error;
     // A transport error from the fallback is the most specific fact we have.
@@ -124,10 +126,15 @@ function firstObservation(primary: Promise<EgressObservation>, secondary: Promis
 export async function observeEgress(
   request: EgressRequest,
   secondary?: EgressRequest,
+  { preferPrimary = false } = {},
 ): Promise<EgressObservation> {
-  if (!secondary) return sequential(request);
-  // Both checks use the same environment/proxy; the caller owns the transports.
-  return firstObservation(probe(request, probes[0]), probe(secondary, probes[1]));
+  const primary = probe(request, probes[0]);
+  if (!secondary) return primaryOrFallback(primary, () => probe(request, probes[1]));
+  const fallback = probe(secondary, probes[1]);
+  if (!preferPrimary) return firstObservation(primary, fallback);
+  // A faster result from a different destination cannot verify the merchant path.
+  void fallback.catch(() => {});
+  return primaryOrFallback(primary, () => fallback);
 }
 
 export async function inspectEgress(request: EgressRequest, secondary?: EgressRequest) {

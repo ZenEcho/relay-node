@@ -22,6 +22,22 @@ export function sessionRefreshFailure(reason?: unknown) {
   });
 }
 
+// 轮换后的 Session 必须能交给控制台回传后台：Cookie 只留 chatgpt.com 原域，别把
+// 探测请求或第三方域名的 Cookie 写进凭证。
+export function stampLatestSession(context: RuntimeContext) {
+  const session = context.session;
+  const accessToken = session?.accessToken || session?.access_token;
+  if (!session || typeof accessToken !== 'string' || !accessToken.trim()) return;
+  context.latestSession = JSON.stringify({
+    ...session,
+    accessToken,
+    account: session.account || (context.accountId ? { id: context.accountId } : undefined),
+    cookies: (context.environment?.cookies || []).filter((cookie) =>
+      /(?:^|\.)chatgpt\.com$/.test(cookie.domain || ''),
+    ),
+  });
+}
+
 export function isExpiredAccessToken(error: unknown): boolean {
   const value = error as {
     status?: number;
@@ -142,6 +158,8 @@ export async function refreshExpiredAccessToken(
       throw new Error('刷新后的认证无法核验原用户，未重试原请求');
     // Keep the accepted account/user binding and rotated cookie set together.
     context.userId = userId || nextSession.user?.id || info.user?.id;
+    // 反应式刷新同样是一次轮换：新一代凭证要能随失败/成功回传后台。
+    stampLatestSession(context);
   } catch (error) {
     context.session = previousSession;
     context.accountId = previousAccount;

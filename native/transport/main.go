@@ -59,6 +59,9 @@ func targetPermitted(target *url.URL, method string) bool {
 
 // Classify locally; never return raw errors containing proxy credentials or URLs.
 func transportErrorCode(err error) string {
+	if errors.Is(err, errProxyIPv6Unsupported) {
+		return "PROXY_IPV6_UNSUPPORTED"
+	}
 	detail := strings.ToLower(err.Error())
 	if status := proxyConnectStatus(err); status != 0 {
 		switch status {
@@ -160,7 +163,11 @@ func main() {
 			var err error
 			client, observer, err = newObservedClient(input.Profile, input.Proxy)
 			if err != nil {
-				send(map[string]any{"id": input.ID, "error": "transport initialization failed"})
+				response := map[string]any{"id": input.ID, "error": "transport initialization failed"}
+				if errors.Is(err, errProxyIPv6Unsupported) {
+					response["code"] = transportErrorCode(err)
+				}
+				send(response)
 				continue
 			}
 			for _, c := range input.Cookies {

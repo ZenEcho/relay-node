@@ -60,6 +60,7 @@ const transportErrors: Record<string, string> = {
   PROXY_SOCKS_HTTP_RESPONSE:
     'SOCKS5 握手收到 HTTP 响应，可能是网关拒绝当前出口 IP 或端口协议不匹配，请检查代理访问限制及端口',
   PROXY_PROTOCOL_MISMATCH: '代理协议不匹配，请核对供应商提供的是 HTTP、HTTPS 还是 SOCKS5',
+  PROXY_IPV6_UNSUPPORTED: '代理连接仅支持 IPv4，请检查代理网关和目标地址',
   UPSTREAM_TIMEOUT: '代理或目标服务连接超时，请检查网关可用性和网络',
   UPSTREAM_DNS_FAILED: '代理或目标服务域名解析失败',
   UPSTREAM_CONNECTION_FAILED: '代理或目标服务连接失败，请检查地址、端口和网关可用性',

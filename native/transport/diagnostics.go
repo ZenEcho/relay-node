@@ -6,12 +6,14 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	http "github.com/bogdanfinn/fhttp"
@@ -139,11 +141,24 @@ type observedDialer struct {
 	observer *transportObserver
 }
 
+var errProxyIPv6Unsupported = errors.New("proxy connections require IPv4")
+
+func isIPv6Literal(host string) bool {
+	address, err := netip.ParseAddr(host)
+	return err == nil && address.Is6()
+}
+
 func (d *observedDialer) Dial(network, address string) (net.Conn, error) {
 	return d.DialContext(context.Background(), network, address)
 }
 
 func (d *observedDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if d.observer.proxyScheme != "" {
+		host, _, err := net.SplitHostPort(address)
+		if err == nil && isIPv6Literal(host) {
+			return nil, errProxyIPv6Unsupported
+		}
+	}
 	state := d.observer.active()
 	if state != nil {
 		state.update(func(*TransportDiagnostic) { state.dialing++ })
@@ -188,18 +203,32 @@ func newObservedClient(profileName, proxyURL string, extraOptions ...tls.HttpCli
 		tls.WithCookieJar(jar), tls.WithNotFollowRedirects(),
 	}
 	options = append(options, extraOptions...)
+	observer := &transportObserver{}
 	if proxyURL != "" {
-		options = append(options, tls.WithProxyUrl(proxyURL))
+		parsed, err := url.Parse(proxyURL)
+		if err != nil {
+			return nil, nil, err
+		}
+		if isIPv6Literal(parsed.Hostname()) {
+			return nil, nil, errProxyIPv6Unsupported
+		}
+		observer.proxyScheme = parsed.Scheme
+		// HTTP(S) uses the round tripper's tcp4 setting for the gateway dial.
+		// SOCKS selects tcp internally, so check its socket family before connect.
+		options = append(options, tls.WithProxyUrl(proxyURL), tls.WithDisableIPV6(), tls.WithDialer(net.Dialer{
+			Control: func(network, _ string, _ syscall.RawConn) error {
+				if network == "tcp6" {
+					return errProxyIPv6Unsupported
+				}
+				return nil
+			},
+		}))
 	}
 	// Constructing a client performs no network I/O. This obtains the exact
-	// existing direct/HTTP/HTTPS/SOCKS dialer and its original security defaults.
+	// library dialer with its proxy protocol and TLS behavior intact.
 	base, err := tls.NewHttpClient(tls.NewNoopLogger(), options...)
 	if err != nil {
 		return nil, nil, err
-	}
-	observer := &transportObserver{}
-	if parsed, err := url.Parse(proxyURL); err == nil {
-		observer.proxyScheme = parsed.Scheme
 	}
 	dialer := &observedDialer{inner: base.GetDialer(), observer: observer}
 	options = append(options, tls.WithProxyUrl(""), tls.WithProxyDialerFactory(

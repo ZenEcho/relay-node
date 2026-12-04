@@ -1,12 +1,19 @@
 import { spawn } from 'node:child_process';
+import dns from 'node:dns/promises';
+import { isIP } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { availableParallelism } from 'node:os';
 import { access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 import type { Cookie, RuntimeContext } from '../../../../packages/contracts/src/execution.js';
-import { executionAborted, throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
+import {
+  executionAborted,
+  executionOperation,
+  throwIfExecutionAborted,
+} from '../../../../packages/runtime/src/cancellation.js';
 import type { SentinelAuthorizer, SentinelRequest } from '../../../../packages/contracts/src/sentinel.js';
+import { startSdkProxy } from '../transport/browser-proxy.js';
 
 export type ReferenceSentinelOptions = {
   // Pinned packaged runtime, or an explicitly configured trusted local bridge.
@@ -218,6 +225,22 @@ function upstreamFailure(value: unknown): string | undefined {
     return 'UPSTREAM_UNAVAILABLE';
 }
 
+async function resolveIPv4Proxy(proxy: URL, timeoutMs: number, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(Math.min(timeoutMs, 10000));
+  try {
+    const { address } = await executionOperation(
+      signal ? AbortSignal.any([signal, timeout]) : timeout,
+      () => dns.lookup(proxy.hostname, { family: 4 }),
+    );
+    if (isIP(address) !== 4) throw new Error();
+    proxy.hostname = address;
+    return proxy.href;
+  } catch {
+    throwIfExecutionAborted(signal);
+    throw failure(timeout.aborted ? 'UPSTREAM_TIMEOUT' : 'UPSTREAM_UNAVAILABLE');
+  }
+}
+
 function tokenFailure(value: unknown, request: SentinelRequest, kind: 'p' | 'so'): string | undefined {
   const prefix = kind === 'p' ? 'MAIN' : 'OBSERVER';
   if (!validHeader(value)) return prefix + '_HEADER_INVALID';
@@ -283,12 +306,16 @@ export function createReferenceSentinelAuthorizer(
     if (!/^[a-zA-Z]{2,8}(?:-[a-zA-Z0-9]{1,8})*$/.test(language)) throw failure('PROFILE_BINDING');
     const proxy = environment.proxyUrl;
     if (environment.networkMode === 'proxy' && !proxy) throw failure('PROFILE_BINDING');
+    let proxyUrl: URL | undefined;
     if (proxy) {
       try {
-        if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(new URL(proxy).protocol)) throw new Error();
+        proxyUrl = new URL(proxy);
+        if (!proxyUrl.hostname || !['http:', 'https:', 'socks5:', 'socks5h:'].includes(proxyUrl.protocol))
+          throw new Error();
       } catch {
         throw failure('PROFILE_BINDING');
       }
+      if (proxyUrl.hostname.startsWith('[')) throw failure('PROXY_IPV6_DISABLED');
     }
     const binding = {
       environmentId: environment.id,
@@ -300,25 +327,48 @@ export function createReferenceSentinelAuthorizer(
       headers: JSON.stringify(environment.headers),
     };
     const cookies = cookieHeader(environment.cookies, page, request.deviceId);
-    const output: any = await runBridge(
-      bridgePath,
-      {
-        ua,
-        deviceId: request.deviceId,
-        flow: request.flow,
-        pageUrl: page.href,
-        proxy,
-        cookieHeader: cookies,
-        version,
-        language,
-        ...platform,
-        sentinelOrigin: page.origin,
-        cores: availableParallelism(),
-        timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
-      },
-      timeoutMs,
-      signal,
-    );
+    const input = {
+      ua,
+      deviceId: request.deviceId,
+      flow: request.flow,
+      pageUrl: page.href,
+      proxy,
+      cookieHeader: cookies,
+      version,
+      language,
+      ...platform,
+      sentinelOrigin: page.origin,
+      cores: availableParallelism(),
+      timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    };
+    const deadline = performance.now() + timeoutMs;
+    let gatewayBridge: Awaited<ReturnType<typeof startSdkProxy>> | undefined;
+    let output: any;
+    try {
+      if (proxyUrl && !isIP(proxyUrl.hostname)) {
+        if (proxyUrl.protocol === 'https:') {
+          // Keep the gateway hostname for TLS verification while restricting the socket to IPv4.
+          try {
+            gatewayBridge = await startSdkProxy(proxy);
+          } catch {
+            throwIfExecutionAborted(signal);
+            throw failure('UPSTREAM_UNAVAILABLE');
+          }
+          const local = new URL(gatewayBridge.server);
+          local.username = gatewayBridge.username;
+          local.password = gatewayBridge.password;
+          input.proxy = local.href;
+        } else {
+          input.proxy = await resolveIPv4Proxy(proxyUrl, timeoutMs, signal);
+        }
+      }
+      throwIfExecutionAborted(signal);
+      const remainingMs = Math.ceil(deadline - performance.now());
+      if (remainingMs <= 0) throw failure('TIMEOUT');
+      output = await runBridge(bridgePath, input, remainingMs, signal);
+    } finally {
+      await gatewayBridge?.close();
+    }
     throwIfExecutionAborted(signal);
     bound(context, request);
     if (

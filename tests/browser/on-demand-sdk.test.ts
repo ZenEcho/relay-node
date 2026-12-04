@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer as httpServer } from 'node:http';
 import { createServer as netServer, connect } from 'node:net';
+import dns from 'node:dns';
 import { once } from 'node:events';
 import { mkdtemp, writeFile, chmod, access, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -41,11 +42,11 @@ async function listen(server: any) {
   await once(server, 'listening');
   return server.address().port;
 }
-function request(port: number, authorization?: string, payload = '') {
+function request(port: number, authorization?: string, payload = '', destination = 'stripe.fixture:443') {
   const socket = connect(port, '127.0.0.1');
   socket.on('error', () => {});
   socket.write(
-    'CONNECT stripe.fixture:443 HTTP/1.1\r\nHost: stripe.fixture:443\r\n' +
+    `CONNECT ${destination} HTTP/1.1\r\nHost: ${destination}\r\n` +
       (authorization ? 'Proxy-Authorization: ' + authorization + '\r\n' : '') +
       '\r\n' +
       payload,
@@ -63,6 +64,53 @@ async function readHeaders(socket: any) {
   }
   return text;
 }
+
+test('the temporary bridge rejects IPv6 proxy literals, including mapped IPv4 addresses', async () => {
+  for (const scheme of ['http', 'https', 'socks5', 'socks5h']) {
+    for (const address of ['[::1]', '[::ffff:127.0.0.1]'])
+      await assert.rejects(startSdkProxy(`${scheme}://${address}:1080`), /代理网关仅支持 IPv4/);
+  }
+});
+
+test('the temporary bridge requests only IPv4 addresses for each upstream proxy protocol', async (t) => {
+  let connections = 0;
+  const upstream = netServer((socket) => {
+    connections++;
+    socket.on('error', () => {});
+    socket.end();
+  });
+  const port = await listen(upstream);
+  t.after(() => upstream.close());
+  const addresses = [
+    { address: '::1', family: 6 },
+    { address: '127.0.0.1', family: 4 },
+  ];
+  const originalLookup = dns.lookup;
+  const lookup = t.mock.method(dns, 'lookup', (host, options, callback) => {
+    if (host !== 'dual-stack.fixture') return originalLookup(host, options, callback);
+    const eligible = addresses.filter(({ family }) => !options.family || options.family === family);
+    queueMicrotask(() =>
+      options.all ? callback(null, eligible) : callback(null, eligible[0].address, eligible[0].family),
+    );
+  });
+  const protocols = ['http', 'https', 'socks5', 'socks5h'];
+  for (const scheme of protocols) {
+    const proxy = await startSdkProxy(`${scheme}://dual-stack.fixture:${port}`);
+    try {
+      const auth = 'Basic ' + Buffer.from(proxy.username + ':' + proxy.password).toString('base64');
+      assert.match(await readHeaders(request(Number(new URL(proxy.server).port), auth)), /^HTTP\/1\.1 502/);
+    } finally {
+      await proxy.close();
+    }
+  }
+  assert.equal(connections, protocols.length);
+  assert.deepEqual(
+    lookup.mock.calls
+      .filter(({ arguments: [hostname] }) => hostname === 'dual-stack.fixture')
+      .map(({ arguments: [, options] }) => options.family),
+    protocols.map(() => 4),
+  );
+});
 
 test('the temporary HTTP bridge authenticates locally and keeps upstream credentials in the CONNECT channel', async (t) => {
   let calls = 0,
@@ -92,6 +140,8 @@ test('the temporary HTTP bridge authenticates locally and keeps upstream credent
   assert.match(await readHeaders(request(localPort)), /^HTTP\/1\.1 407/);
   assert.equal(calls, 0);
   const auth = 'Basic ' + Buffer.from(proxy.username + ':' + proxy.password).toString('base64');
+  assert.match(await readHeaders(request(localPort, auth, '', '[::1]:443')), /^HTTP\/1\.1 502/);
+  assert.equal(calls, 0);
   assert.match(await readHeaders(request(localPort, auth, 'fixture-data')), /^HTTP\/1\.1 200/);
   assert.equal(calls, 1);
   assert.equal(seen, 'Basic ' + Buffer.from('user:pass').toString('base64'));

@@ -1,6 +1,9 @@
 import test, { type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
+import dns from 'node:dns/promises';
+import { once } from 'node:events';
 import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { connect } from 'node:net';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -135,6 +138,81 @@ test('the one-shot reference bridge receives the exact original profile, device,
   assert.equal(JSON.parse(result.soToken!).flow, 'checkout_session_approval');
   assert.notEqual(JSON.parse(result.token).c, JSON.parse(result.soToken!).c);
   assert.equal(Date.parse(result.expiresAt) - Date.parse(result.issuedAt), 60000);
+});
+
+test('the reference bridge pins HTTP and SOCKS proxy gateways to IPv4 and retains the credentials', async (t) => {
+  const f = await fixture(t);
+  t.mock.method(dns, 'lookup', async (hostname, options) => {
+    assert.equal(hostname, 'dual-stack.fixture');
+    assert.deepEqual(options, { family: 4 });
+    return { address: '192.0.2.10', family: 4 };
+  });
+  for (const scheme of ['http', 'socks5', 'socks5h']) {
+    const input = `${scheme}://proxy%40user:private%3Apassword@dual-stack.fixture:12345`;
+    f.context.environment.proxyUrl = input;
+    await f.authorize(f.request);
+    const args = JSON.parse(await readFile(join(f.directory, 'input.json'), 'utf8'));
+    assert.equal(new URL(args.proxy).href, new URL(input.replace('dual-stack.fixture', '192.0.2.10')).href);
+    assert.equal(f.context.environment.proxyUrl, input);
+  }
+});
+
+test('an IPv6-only or literal IPv6 gateway cannot start the reference bridge', async (t) => {
+  const f = await fixture(t);
+  const lookup = t.mock.method(dns, 'lookup', async () => {
+    throw new Error('private IPv6-only gateway lookup failure');
+  });
+  for (const address of ['[::1]', '[::ffff:127.0.0.1]']) {
+    f.context.environment.proxyUrl = `http://${address}:12345`;
+    await assert.rejects(f.authorize(f.request), /PROXY_IPV6_DISABLED/);
+  }
+  assert.equal(lookup.mock.callCount(), 0);
+  f.context.environment.proxyUrl = 'socks5h://private:private@ipv6-only.fixture:12345';
+  await assert.rejects(f.authorize(f.request), (error: Error) => {
+    assert.match(error.message, /UPSTREAM_UNAVAILABLE/);
+    assert.doesNotMatch(error.message, /private|ipv6-only\.fixture/);
+    return true;
+  });
+  await assert.rejects(access(join(f.directory, 'input.json')));
+});
+
+test('cancelling a pending IPv4 gateway lookup leaves the reference bridge unstarted', async (t) => {
+  const f = await fixture(t);
+  const cancellation = new AbortController();
+  f.context.environment.proxyUrl = 'http://gateway.fixture:12345';
+  const authorize = createReferenceSentinelAuthorizer(f.context, { bridgePath: f.bridgePath }, cancellation.signal);
+  t.mock.method(dns, 'lookup', () => {
+    cancellation.abort();
+    return new Promise(() => {});
+  });
+  await assert.rejects(authorize(f.request), { code: 'EXECUTION_ABORTED' });
+  await assert.rejects(access(join(f.directory, 'input.json')));
+});
+
+test('the reference bridge timeout includes IPv4 gateway resolution', async (t) => {
+  const f = await fixture(t, 'setTimeout(() => process.stdout.write(JSON.stringify(out)), 250);');
+  f.context.environment.proxyUrl = 'http://gateway.fixture:12345';
+  t.mock.method(dns, 'lookup', async () => {
+    await new Promise((resolve) => setTimeout(resolve, 320));
+    return { address: '192.0.2.10', family: 4 };
+  });
+  const authorize = createReferenceSentinelAuthorizer(f.context, { bridgePath: f.bridgePath, timeoutMs: 450 });
+  await assert.rejects(authorize(f.request), /TIMEOUT/);
+});
+
+test('HTTPS gateway hostnames use an authenticated IPv4 loopback bridge for the reference process', async (t) => {
+  const f = await fixture(t);
+  const original = 'https://private-user:private-password@gateway.fixture:12345';
+  f.context.environment.proxyUrl = original;
+  await f.authorize(f.request);
+  const args = JSON.parse(await readFile(join(f.directory, 'input.json'), 'utf8'));
+  const proxy = new URL(args.proxy);
+  assert.equal(proxy.hostname, '127.0.0.1');
+  assert.equal(proxy.protocol, 'http:');
+  assert.ok(proxy.username && proxy.password);
+  assert.doesNotMatch(args.proxy, /private|gateway\.fixture/);
+  assert.equal(f.context.environment.proxyUrl, original);
+  await assert.rejects(once(connect(Number(proxy.port), proxy.hostname), 'connect'), { code: 'ECONNREFUSED' });
 });
 
 test('cancelling authorization kills the one-shot reference bridge and its child process group', async (t) => {
