@@ -1277,8 +1277,10 @@ test('custom oaics flow requires Sentinel and forwards both token headers withou
   const confirm = result.requests.find((r) => r.url.endsWith('/payments/checkout/confirm'))!;
   assert.equal(JSON.parse(confirm.headers!['openai-sentinel-token']).flow, 'checkout_session_approval');
   assert.equal(JSON.parse(confirm.headers!['openai-sentinel-so-token']).flow, 'chatgpt_checkout');
-  // Non-zero totals save the tokenised card, exactly as the capture does.
-  assert.equal(JSON.parse(confirm.body!).save_payment_method_for_reuse, true);
+  // The token mints the card with allow_redisplay 'limited', and the merchant
+  // rejects a confirm that asks to keep such a token:
+  // 400 "Card save choice does not match confirmation token".
+  assert.equal('save_payment_method_for_reuse' in JSON.parse(confirm.body!), false);
   assert.equal(confirm.headers?.['x-oaics-server-confirm-card'], 'true');
   assert.equal(confirm.headers?.['x-openai-codex-checkout-view'], '1');
   const authIndex = result.requests.findIndex((r) => r.url.includes('/sentinel/req'));

@@ -138,6 +138,17 @@ const telemetryWrites = new Set([
 // carries both proofs. Replaying the create call with an observer token the web
 // client never sends is a gratuitous divergence from the contract.
 const mainProofOnly = new Set(['/backend-api/payments/checkout']);
+// Stripe Elements records the shopper's "save my card" choice inside the
+// confirmation token: the Payment Element mints allow_redisplay 'always' when
+// the box is ticked and 'limited' when it is not. The merchant then validates
+// the confirm call's save choice against that token and answers
+// 400 "Card save choice does not match confirmation token" when the two
+// disagree, so token minting and the confirm body have to read one value.
+const CARD_ALLOW_REDISPLAY: 'limited' | 'always' = 'limited';
+/** Saving is only offered for a token the shopper let us keep. */
+function savesCardForReuse(amountTotal: number | undefined) {
+  return CARD_ALLOW_REDISPLAY === 'always' && (amountTotal ?? 0) > 0;
+}
 /** An authorization blip is retried; an explicit refusal or abort is not. */
 function retryableAuthorize(error: unknown) {
   const e = error as {
@@ -1270,7 +1281,7 @@ export class ProtocolEngine {
               'payment_method_data[card][cvc]': cvc,
               'payment_method_data[card][exp_month]': month,
               'payment_method_data[card][exp_year]': year,
-              'payment_method_data[allow_redisplay]': 'limited',
+              'payment_method_data[allow_redisplay]': CARD_ALLOW_REDISPLAY,
               'payment_method_data[billing_details][name]': billing.name,
               'payment_method_data[billing_details][email]':
                 this.context.billingEmailBinding?.email || undefined,
@@ -1354,8 +1365,11 @@ export class ProtocolEngine {
       try {
         confirm = await this.chat('商户付款确认', '/backend-api/payments/checkout/confirm', {
           checkout_session_id: this.context.checkout!.id,
-          // The capture saves the payment method for reuse on non-zero totals.
-          ...(quantity === undefined && (this.context.snapshot?.amount_total ?? 0) > 0
+          // The save choice has to agree with the token that was just minted:
+          // a card tokenised with allow_redisplay 'limited' is one the shopper
+          // did not agree to keep, and asking to save it is refused with
+          // 400 "Card save choice does not match confirmation token".
+          ...(quantity === undefined && savesCardForReuse(this.context.snapshot?.amount_total)
             ? { save_payment_method_for_reuse: true }
             : {}),
           confirm_token: this.context.confirmationToken,
