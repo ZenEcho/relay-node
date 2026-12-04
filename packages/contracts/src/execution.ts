@@ -122,7 +122,9 @@ export type RuntimeContext = {
     kind: 'card_replacement' | 'prepayment_retry';
     intentId?: string;
   };
-  // 升级单在执行快照里带 operation='upgrade'；报价、订阅基线与绑卡结果存这里。
+  // 普通订单转为升级时，控制台在报价前锁定原订阅。
+  upgradeBaseline?: UpgradeState['baseline'];
+  // 升级单的报价、订阅基线与绑卡结果。
   upgrade?: UpgradeState;
   [key: string]: any;
 };
@@ -138,6 +140,7 @@ export type ExecutionSnapshot = {
     plan: string;
     // 老单没有该字段 = purchase。升级单由节点自行从 plan 推导 planName/plan_type。
     operation?: 'purchase' | 'upgrade';
+    allowUpgrade?: boolean;
     creditQuantity?: number;
     checkoutMode?: 'custom' | 'hosted';
     // Set on a card-decline mode-fallback attempt: the mode that already

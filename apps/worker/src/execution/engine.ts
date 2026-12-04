@@ -236,6 +236,7 @@ export class ProtocolEngine {
     const names: Record<string, string> = {
       card: '请求付款卡片',
       authorize: '请求付款派发授权',
+      'select-upgrade': '确认升级执行路径',
       verification: '客户验证协调',
       finish: '提交执行结果',
     };
@@ -247,7 +248,7 @@ export class ProtocolEngine {
           method: 'POST',
           path: `/api/worker/runs/${this.assignment.run.id}/${action}`,
           action,
-          ...body,
+          ...(action === 'select-upgrade' ? {} : body),
         },
         async (capture) => {
           const result = await executionOperation(this.control.signal, () =>

@@ -161,7 +161,11 @@ test('polling gives up after the bounded number of subscription reads', async ()
 type Scenario = {
   plan?: string;
   operation?: 'purchase' | 'upgrade';
+  allowUpgrade?: boolean;
+  selectUpgradeResult?: { ok: boolean | string };
+  upgradeBaseline?: RuntimeContext['upgradeBaseline'];
   omitOperation?: boolean;
+  accountId?: string;
   entitlement?: Record<string, any>;
   subscription?: Record<string, any>;
   afterUpdate?: Record<string, any>;
@@ -179,6 +183,7 @@ type Scenario = {
   demo?: boolean;
   mode?: 'execute' | 'reconcile' | 'cleanup';
   paymentSubmitted?: boolean;
+  dispatches?: Assignment['run']['dispatches'];
 };
 
 class UpgradeTransport extends DemoTransport {
@@ -214,7 +219,7 @@ class UpgradeTransport extends DemoTransport {
       return json({
         accounts: {
           default: {
-            account: { account_id: 'demo-account', plan_type: 'plus' },
+            account: { account_id: this.scenario.accountId ?? 'demo-account', plan_type: 'plus' },
             entitlement: this.scenario.entitlement ?? {
               has_active_subscription: true,
               subscription_plan: 'chatgptplusplan',
@@ -312,17 +317,22 @@ async function execute(scenario: Scenario = {}) {
   const assignment = {
     run: {
       id: 'upgrade-order',
-      order: { cdkRedeemType: 'to_pro_20', cdkPaymentCurrency: 'PHP' },
+      order: {
+        cdkRedeemType: scenario.operation === 'purchase' ? scenario.plan ?? 'gpt_pro_20x' : 'to_pro_20',
+        cdkPaymentCurrency: 'PHP',
+      },
       workflow: {
         plan: scenario.plan ?? 'gpt_pro_20x',
         ...(scenario.omitOperation ? {} : { operation: scenario.operation ?? 'upgrade' }),
+        allowUpgrade: scenario.allowUpgrade,
         cleanup: {},
       },
       paymentSubmitted: scenario.paymentSubmitted === true,
-      dispatches: {},
+      dispatches: scenario.dispatches || {},
     },
     context: {
       environment,
+      upgradeBaseline: scenario.upgradeBaseline,
       credential: JSON.stringify({
         accessToken: 'test-access',
         account: { id: 'demo-account' },
@@ -359,6 +369,11 @@ async function execute(scenario: Scenario = {}) {
     request: async (action: string, body: any = {}) => {
       throwIfAborted(cancellation);
       if (action === 'step') return {};
+      if (action === 'select-upgrade') {
+        assert.equal(assignment.run.workflow.operation, 'purchase');
+        commands.push({ action, body: structuredClone(body) });
+        return scenario.selectUpgradeResult ?? { ok: true };
+      }
       commands.push({ action, body });
       if (action === 'check') return {};
       if (action === 'card')
@@ -388,6 +403,88 @@ function throwIfAborted(cancellation: AbortController) {
 const pathOf = (input: HttpInput) => new URL(input.url).pathname;
 const indexOfPath = (requests: HttpInput[], path: string) =>
   requests.findIndex((request) => pathOf(request) === path);
+
+test('an ordinary Pro order upgrades the original Plus subscription only after controller approval', async () => {
+  const result = await execute({
+    operation: 'purchase',
+    allowUpgrade: true,
+    plan: 'gpt_pro_5x',
+    targetPlanType: 'prolite',
+  });
+  const selections = result.commands.filter((entry) => entry.action === 'select-upgrade');
+  assert.equal(selections.length, 1);
+  assert.deepEqual(selections[0].body.baseline, { id: 'sub_upgrade_1', planType: 'plus' });
+  assert.equal(selections[0].body.context.originalSubscription.has_active_subscription, true);
+  assert.equal(selections[0].body.context.upgradeBaseline, undefined);
+  assert.deepEqual(result.assignment.context.upgradeBaseline, selections[0].body.baseline);
+  assert.equal(result.assignment.run.workflow.operation, 'upgrade');
+  assert.equal(result.updateBodies.length, 1);
+  assert.equal(result.updateBodies[0].updated_plan, 'chatgptprolite');
+  assert.ok(result.finishes.some((finish) => finish.status === 'paid'));
+  assert.equal(indexOfPath(result.requests, '/backend-api/payments/checkout'), -1);
+
+  const selectAt = result.commands.indexOf(selections[0]);
+  const quoteAt = result.commands.findIndex((entry) => entry.body.stage === 'upgrade_quote_ready');
+  const cardAt = result.commands.findIndex((entry) => entry.action === 'card');
+  assert.ok(selectAt < quoteAt && quoteAt < cardAt);
+});
+
+test('controller refusal leaves the operation unchanged and stops before quoting or acquiring a card', async () => {
+  const result = await execute({ operation: 'purchase', allowUpgrade: true, selectUpgradeResult: { ok: 'true' } });
+  assert.ok(result.commands.some((entry) => entry.action === 'select-upgrade'));
+  assert.equal(result.assignment.run.workflow.operation, 'purchase');
+  assert.equal(result.assignment.context.upgradeBaseline, undefined);
+  assert.equal(result.finishes[0].status, 'failed');
+  assert.match(result.finishes[0].error, /控制台未确认本单转为升级/);
+  assert.equal(indexOfPath(result.requests, '/backend-api/subscriptions/update/preview'), -1);
+  assert.equal(result.commands.some((entry) => entry.action === 'card' || entry.action === 'authorize'), false);
+});
+
+test('automatic upgrade does not select an ineligible or already-dispatched order', async (t) => {
+  const cases: [string, Partial<Scenario>][] = [
+    ['workflow opt-out', { allowUpgrade: false }],
+    ['unsupported target', { plan: 'gpt_pro_10x' }],
+    ['same tier', { subscription: { plan_type: 'pro' } }],
+    ['pending change', { subscription: { pending_update: true } }],
+    ['unconfirmed expiry', { subscription: { active_until: undefined } }],
+    ['foreign account', { accountId: 'another-account' }],
+    ['earlier dispatch', { dispatches: { merchant_confirm: new Date().toISOString() } }],
+  ];
+  for (const [name, options] of cases) {
+    await t.test(name, async () => {
+      const result = await execute({ operation: 'purchase', allowUpgrade: true, ...options });
+      assert.equal(result.finishes[0].status, 'failed');
+      assert.equal(result.commands.some((entry) => entry.action === 'select-upgrade' || entry.action === 'card'), false);
+      assert.equal(indexOfPath(result.requests, '/backend-api/payments/checkout'), -1);
+      assert.equal(indexOfPath(result.requests, '/backend-api/subscriptions/update/preview'), -1);
+    });
+  }
+});
+
+test('an ordinary Pro order on a free account keeps the purchase path when upgrading is enabled', async () => {
+  const result = await execute({
+    operation: 'purchase',
+    allowUpgrade: true,
+    plan: 'gpt_pro_5x',
+    demo: true,
+    entitlement: { has_active_subscription: false, subscription_plan: 'chatgptfreeplan' },
+  });
+  assert.ok(result.finishes.some((finish) => finish.status === 'completed'));
+  assert.equal(result.commands.some((entry) => entry.action === 'select-upgrade'), false);
+  assert.notEqual(indexOfPath(result.requests, '/backend-api/payments/checkout'), -1);
+});
+
+test('a resumed automatic upgrade requires the same subscription baseline before quoting', async () => {
+  const result = await execute({
+    operation: 'upgrade',
+    allowUpgrade: true,
+    upgradeBaseline: { id: 'sub_original', planType: 'plus' },
+  });
+  assert.equal(result.finishes[0].status, 'failed');
+  assert.match(result.finishes[0].error, /升级前订阅已变化/);
+  assert.equal(result.commands.some((entry) => entry.action === 'select-upgrade' || entry.action === 'card'), false);
+  assert.equal(indexOfPath(result.requests, '/backend-api/subscriptions/update/preview'), -1);
+});
 
 test('plus upgrades to Pro 20x through one quote, one card and one subscription update', async () => {
   const result = await execute();

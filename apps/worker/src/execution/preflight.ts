@@ -14,9 +14,9 @@ import {
   stampLatestSession,
 } from './session-refresh.js';
 import type { ExecutionServices } from './services.js';
-import { isCreditPaymentPlan } from '../../../../packages/rules/src/plans.js';
+import { isCreditPaymentPlan, isUpgradePlan } from '../../../../packages/rules/src/plans.js';
 import { bindCreditAccount } from './credit-checkout.js';
-import { prepareUpgradePreflight } from './upgrade.js';
+import { prepareUpgradePreflight, terminalUpgrade } from './upgrade.js';
 
 const CHECKOUT_PATH = '/backend-api/payments/checkout';
 // accessToken 有 10 天寿命，而 refresh token 是一次性轮换的：同一份登录只要还有
@@ -289,9 +289,24 @@ export async function preflightExecution(services: ExecutionServices) {
       },
     });
   const { context, assignment } = services;
-  const credits = isCreditPaymentPlan(assignment.run.workflow.plan);
+  const { run } = assignment;
+  const { workflow } = run;
+  const credits = isCreditPaymentPlan(workflow.plan);
   // 升级单必须拿着当前订阅做方向校验：不能因为"已有有效订阅"被新购守卫拦下。
-  const upgrade = assignment.run.workflow.operation === 'upgrade';
+  const upgrade = workflow.operation === 'upgrade';
+  const canSelectUpgrade =
+    !upgrade &&
+    workflow.allowUpgrade === true &&
+    isUpgradePlan(workflow.plan) &&
+    assignment.mode === 'execute' &&
+    !run.paymentSubmitted &&
+    !Object.keys(run.dispatches || {}).length &&
+    !context.checkout &&
+    !context.checkoutResume &&
+    !context.intent &&
+    !context.paymentPage &&
+    !context.upgrade &&
+    !context.upgradeBaseline;
   if (credits) bindCreditAccount(context, assignment.demo);
   services.context.billing ||= services.assignment.billing ? { ...services.assignment.billing } : null;
   if (!services.context.billingEmailBinding) {
@@ -320,6 +335,7 @@ export async function preflightExecution(services: ExecutionServices) {
   }
   if (
     upgrade ||
+    canSelectUpgrade ||
     forceSessionRefresh ||
     !context.originalSubscription ||
     (!context.checkout && context.originalSubscription.is_delinquent === true)
@@ -330,20 +346,30 @@ export async function preflightExecution(services: ExecutionServices) {
       '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
     );
     const accounts = Object.values(info.accounts || {}) as any[];
+    const accessToken = context.session?.accessToken || context.session?.access_token;
+    const accountClaim = canSelectUpgrade
+      ? tokenClaims(accessToken)['https://api.openai.com/auth']?.chatgpt_account_id
+      : undefined;
     const expectedAccountId =
-      context.accountId || context.session?.account?.id || context.session?.account?.account_id;
+      context.accountId || context.session?.account?.id || context.session?.account?.account_id ||
+      (typeof accountClaim === 'string' ? accountClaim : undefined);
     const selected = expectedAccountId
       ? accounts.find((a) => (a.account?.account_id || a.account?.id) === expectedAccountId)
       : info.accounts?.default || accounts[0];
     const accountId = selected?.account?.account_id || selected?.account?.id;
     if (!accountId) throw new Error('订阅查询未返回原账号');
     const entitlement = selected.entitlement || {};
-    if (forceSessionRefresh || entitlement.is_delinquent === true)
-      verifySessionIdentity(context, {
-        accessToken: context.session?.accessToken,
-        account: selected.account,
-        user: info.user,
-      });
+    const selectingUpgrade =
+      canSelectUpgrade && entitlement.has_active_subscription === true && entitlement.is_delinquent !== true;
+    if (selectingUpgrade && (!expectedAccountId || (accountClaim && accountClaim !== accountId)))
+      throw terminalUpgrade('无法确认升级所需的原账号');
+    if (forceSessionRefresh || entitlement.is_delinquent === true || selectingUpgrade)
+      verifySessionIdentity(
+        selectingUpgrade
+          ? { ...context, accountId: expectedAccountId, userId: context.userId || context.session?.user?.id }
+          : context,
+        { accessToken, account: selected.account, user: info.user },
+      );
     if (
       entitlement.has_active_subscription && entitlement.is_delinquent === true &&
       !expectedAccountId && accounts.length !== 1
@@ -353,6 +379,15 @@ export async function preflightExecution(services: ExecutionServices) {
     context.userId ||= info.user?.id;
     context.originalSubscription = entitlement;
     delete context.preCheckoutRenewalCancelled;
+    if (selectingUpgrade) {
+      const baseline = await prepareUpgradePreflight(services, { requireCurrentSubscription: true });
+      const result = await services.command('select-upgrade', { context, baseline });
+      if (result?.ok !== true) throw terminalUpgrade('控制台未确认本单转为升级');
+      context.upgradeBaseline = baseline;
+      workflow.operation = 'upgrade';
+      services.setStage('subscription_ready');
+      return false;
+    }
   }
   if (upgrade) {
     // 升级由节点只读当前订阅并校验档位方向；不取消续费，也不发起新购。

@@ -109,14 +109,21 @@ function upgradeSource(subscription: any, entitlement: any, targetPlanType: stri
   return { id: subscriptionId, planType };
 }
 
-function assertSubscriptionUpgradable(subscription: any) {
+function assertSubscriptionUpgradable(subscription: any, { requireActiveUntil = false } = {}) {
   if (subscription?.is_delinquent === true)
     throw terminalUpgrade('原账号订阅处于欠费状态，不能升级');
   if (subscription?.pending_update)
     throw terminalUpgrade('原订阅存在待生效的套餐变更，请先核对账号套餐');
   const activeUntil = Date.parse(subscription?.active_until);
+  if (requireActiveUntil && !Number.isFinite(activeUntil))
+    throw terminalUpgrade('无法确认原订阅仍在有效期内');
   if (Number.isFinite(activeUntil) && activeUntil <= Date.now())
     throw terminalUpgrade('原订阅已到期，不能执行升级');
+}
+
+function assertUpgradeBaseline(expected: UpgradeState['baseline'] | undefined, actual: UpgradeState['baseline']) {
+  if (expected && (expected.id !== actual.id || expected.planType !== actual.planType))
+    throw terminalUpgrade('升级前订阅已变化，需重新核查后再试');
 }
 
 /**
@@ -710,9 +717,12 @@ async function submitUpgrade(
 }
 
 /** preflight：升级单必须在账号有有效订阅、未欠费且方向严格递增时才继续。 */
-export async function prepareUpgradePreflight(services: ExecutionServices) {
+export async function prepareUpgradePreflight(
+  services: ExecutionServices,
+  { requireCurrentSubscription = false } = {},
+) {
   const target = requireUpgradeTarget(services);
-  const entitlement = services.context.originalSubscription || {};
+  const { originalSubscription: entitlement = {}, upgradeBaseline, upgrade: prior } = services.context;
   if (entitlement.has_active_subscription !== true)
     throw terminalUpgrade('升级需要账号当前有有效付费订阅');
   if (entitlement.is_delinquent === true)
@@ -720,31 +730,37 @@ export async function prepareUpgradePreflight(services: ExecutionServices) {
   const accountId = requireAccountId(services);
   const subscription = await readSubscription(services, accountId);
   // 已经生效的升级只差收尾：方向校验会把"当前已是目标套餐"当错误，所以先认已应用。
-  const prior = services.context.upgrade;
-  if (prior?.baseline && upgradeSubscriptionConfirmed(subscription, prior.baseline, target.planType))
-    return;
-  assertSubscriptionUpgradable(subscription);
-  upgradeSource(subscription, entitlement, target.planType);
+  if (prior?.baseline) {
+    assertUpgradeBaseline(upgradeBaseline, prior.baseline);
+    if (upgradeSubscriptionConfirmed(subscription, prior.baseline, target.planType)) return prior.baseline;
+  }
+  const requireCurrent = requireCurrentSubscription || !!upgradeBaseline;
+  assertSubscriptionUpgradable(subscription, { requireActiveUntil: requireCurrent });
+  const baseline = upgradeSource(
+    subscription,
+    requireCurrent ? undefined : entitlement,
+    target.planType,
+  );
+  assertUpgradeBaseline(upgradeBaseline, baseline);
+  return baseline;
 }
 
 export async function runUpgrade(services: ExecutionServices) {
   const target = requireUpgradeTarget(services);
   const accountId = requireAccountId(services);
   const subscription = await readSubscription(services, accountId);
-  const prior = services.context.upgrade;
+  const { upgrade: prior, upgradeBaseline, originalSubscription: entitlement } = services.context;
+  if (prior?.baseline) assertUpgradeBaseline(upgradeBaseline, prior.baseline);
   // 上一次执行（或本次执行的前半段）已经让订阅变成目标套餐：只核对、不再付款。
   if (prior?.baseline && upgradeSubscriptionConfirmed(subscription, prior.baseline, target.planType)) {
     services.context.upgrade = { ...prior, confirmedAt: new Date().toISOString() };
     await services.success();
     return;
   }
-  assertSubscriptionUpgradable(subscription);
-  const baseline = upgradeSource(subscription, services.context.originalSubscription, target.planType);
-  if (
-    prior?.baseline &&
-    (prior.baseline.id !== baseline.id || prior.baseline.planType !== baseline.planType)
-  )
-    throw terminalUpgrade('升级前订阅已变化，需重新核查后再试');
+  assertSubscriptionUpgradable(subscription, { requireActiveUntil: !!upgradeBaseline });
+  const baseline = upgradeSource(subscription, upgradeBaseline ? undefined : entitlement, target.planType);
+  assertUpgradeBaseline(upgradeBaseline, baseline);
+  assertUpgradeBaseline(prior?.baseline, baseline);
   let state: UpgradeState;
   if (prior?.attemptId && prior.planName === target.planName) state = prior;
   else {
