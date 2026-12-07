@@ -234,7 +234,8 @@ test('repeated bridge outages are bounded and unknown or identity failures never
       }),
       new RegExp(reason),
     );
-    assert.equal(attempts, reason === 'UPSTREAM_UNAVAILABLE' ? 2 : 1);
+    // 主机级故障（上游不可达、未知桥故障）当场重签一次；身份类错误一次都不重试。
+    assert.equal(attempts, reason === 'MAIN_IDENTITY_MISMATCH' ? 1 : 2);
     assert.equal(context.sentinel, undefined);
   }
 });

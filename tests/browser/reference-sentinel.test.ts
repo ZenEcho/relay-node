@@ -366,7 +366,14 @@ test('bridge diagnostics distinguish transient transport failures from invalid c
   for (const [mutation, reason, retryable] of [
     ["out.error = 'proto2: ETIMEDOUT private-secret';", 'UPSTREAM_TIMEOUT', true],
     ["out.error = 'proto2: fetch failed private-secret';", 'UPSTREAM_UNAVAILABLE', true],
-    ["out.error = 'driver 无 c private-secret';", 'DRIVER_CHALLENGE_MISSING', false],
+    ["out.error = 'driver 无 c private-secret';", 'DRIVER_CHALLENGE_MISSING', true],
+    ["out.error = 'bootstrap: private-secret';", 'BRIDGE_BOOTSTRAP', true],
+    ["out.error = 'ProxyAgent 构造失败：private-secret';", 'BRIDGE_PROXY_AGENT', true],
+    ["out.error = 'sdk: private-secret';", 'BRIDGE_SDK_LOAD', true],
+    ["out.error = 'fatal: private-secret';", 'BRIDGE_FATAL', true],
+    ["out.error = 'driver decode: private-secret';", 'BRIDGE_DRIVER_DECODE', false],
+    ["out.error = 'proto2: private-secret';", 'BRIDGE_PROTO', false],
+    ["out.error = 'bad args json: private-secret';", 'BRIDGE_ARGS_INVALID', false],
     [
       "out.main = JSON.stringify({p:'private-secret',id:'wrong',flow:args.flow});",
       'MAIN_IDENTITY_MISMATCH',
@@ -380,6 +387,10 @@ test('bridge diagnostics distinguish transient transport failures from invalid c
       assert.equal(error.runtimeDiagnostic.retryable, retryable);
       assert.equal(JSON.stringify(error).includes('private-secret'), false);
       assert.equal(error.message.includes('private-secret'), false);
+      // 分类码之外只留内容的短指纹：可跨单比对同一种桥故障，看不到桥输出。
+      // 上游传输类失败有自己的码，不重复记指纹。
+      if (reason.startsWith('BRIDGE_'))
+        assert.match(error.runtimeDiagnostic.fingerprint, /^[a-f0-9]{8}$/);
       return true;
     });
   }

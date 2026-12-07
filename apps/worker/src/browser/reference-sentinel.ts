@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import dns from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { isAbsolute } from 'node:path';
@@ -23,14 +24,48 @@ export type ReferenceSentinelOptions = {
 };
 
 const OUTPUT_LIMIT = 512 * 1024;
-function failure(reason: string): Error {
+// 桥的 error 字符串只用于分类，永远不外带：固定码表 + 内容指纹。日志里既不用靠
+// "BRIDGE_RUNTIME_ERROR" 猜（起不来 / 代理构造失败 / 资产加载失败 / 驱动解码失败
+// 全被压成同一个码），也不会把桥的私有输出、路径或凭据带进审计。
+const bridgeFaults: readonly (readonly [RegExp, string])[] = [
+  [/^bad args json/i, 'BRIDGE_ARGS_INVALID'],
+  [/^ProxyAgent/i, 'BRIDGE_PROXY_AGENT'],
+  [/^bootstrap:/i, 'BRIDGE_BOOTSTRAP'],
+  [/^sdk\.__proto2/i, 'BRIDGE_SDK_PROTO'],
+  [/^sdk:/i, 'BRIDGE_SDK_LOAD'],
+  [/^proto2:/i, 'BRIDGE_PROTO'],
+  [/^driver decode:/i, 'BRIDGE_DRIVER_DECODE'],
+  [/^fatal:/i, 'BRIDGE_FATAL'],
+];
+// 起不来、资产读一半、内存/进程数不够：主机级偶发，换一次重试通常就过。
+// 参数、协议、驱动解码是确定性错误，同一份输入重试只会重复同一次失败。
+const transientFaults = new Set([
+  'TIMEOUT',
+  'UPSTREAM_TIMEOUT',
+  'UPSTREAM_UNAVAILABLE',
+  'BRIDGE_RUNTIME_ERROR',
+  'BRIDGE_PROXY_AGENT',
+  'BRIDGE_BOOTSTRAP',
+  'BRIDGE_SDK_LOAD',
+  'DRIVER_CHALLENGE_MISSING',
+  'BRIDGE_FATAL',
+]);
+function bridgeFault(value: unknown): { reason: string; fingerprint?: string } {
+  if (typeof value !== 'string') return { reason: 'BRIDGE_RUNTIME_ERROR' };
+  const text = value.trim();
+  const reason = bridgeFaults.find(([pattern]) => pattern.test(text))?.[1] ?? 'BRIDGE_RUNTIME_ERROR';
+  const fingerprint = createHash('sha256').update(text).digest('hex').slice(0, 8);
+  return { reason, fingerprint };
+}
+function failure(reason: string, fingerprint?: string): Error {
   // Never include bridge output, arguments, credentials or its private path.
   return Object.assign(new Error('参考 Sentinel 授权未完成：' + reason), {
     code: 'SENTINEL_AUTH_REQUIRED',
     runtimeDiagnostic: {
       component: 'reference_bridge',
       reason,
-      retryable: ['UPSTREAM_TIMEOUT', 'UPSTREAM_UNAVAILABLE'].includes(reason),
+      ...(fingerprint ? { fingerprint } : {}),
+      retryable: transientFaults.has(reason),
     },
   });
 }
@@ -393,12 +428,12 @@ export function createReferenceSentinelAuthorizer(
     if (!output || typeof output !== 'object' || Array.isArray(output)) throw failure('OUTPUT_SHAPE_INVALID');
     if (output.error) {
       // Classify known transport errors without retaining the bridge's private output.
-      const reason =
-        upstreamFailure(output.error) ||
-        (typeof output.error === 'string' && output.error.startsWith('driver 无 c')
-          ? 'DRIVER_CHALLENGE_MISSING'
-          : 'BRIDGE_RUNTIME_ERROR');
-      throw failure(reason);
+      const upstream = upstreamFailure(output.error);
+      if (upstream) throw failure(upstream);
+      if (typeof output.error === 'string' && output.error.startsWith('driver 无 c'))
+        throw failure('DRIVER_CHALLENGE_MISSING');
+      const fault = bridgeFault(output.error);
+      throw failure(fault.reason, fault.fingerprint);
     }
     const mainFailure = tokenFailure(output.main, request, 'p');
     if (mainFailure) throw failure(mainFailure);

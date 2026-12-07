@@ -141,6 +141,10 @@ export function auditError(error: unknown, depth = 0): any {
             reason: /^[A-Z_]{1,64}$/.test(e.runtimeDiagnostic.reason || '')
               ? e.runtimeDiagnostic.reason
               : undefined,
+            // 桥错误内容的短指纹：够跨单比对同一种故障，又不带出桥的私有输出。
+            fingerprint: /^[a-f0-9]{8,16}$/.test(e.runtimeDiagnostic.fingerprint || '')
+              ? e.runtimeDiagnostic.fingerprint
+              : undefined,
             retryable: e.runtimeDiagnostic.retryable === true,
           },
         }

@@ -168,11 +168,13 @@ export async function authorizeSentinel(
     } catch (error) {
       throwIfExecutionAborted(signal);
       const diagnostic = (error as any)?.runtimeDiagnostic;
+      // 桥主机级故障（起不来、资产读一半、代理构造失败、超时）当场重签一次就有很
+      // 大概率过；账号/设备/页面绑定类错误换一次只会重复同一份证据，明确不重试。
       const transient =
         (error as any)?.code === 'SENTINEL_AUTH_REQUIRED' &&
         diagnostic?.component === 'reference_bridge' &&
         diagnostic.retryable === true &&
-        ['UPSTREAM_TIMEOUT', 'UPSTREAM_UNAVAILABLE'].includes(diagnostic.reason);
+        !/^(?:MAIN_|OBSERVER_|IDENTITY_|COOKIE_|PROFILE_|PAGE_)/.test(String(diagnostic.reason || ''));
       if (!transient || attempts >= 2) throw error;
       retryReason = diagnostic.reason;
       await executionOperation(signal, () => delay(250));

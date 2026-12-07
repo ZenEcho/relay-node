@@ -853,7 +853,10 @@ export class ProtocolEngine {
         account_id: this.context.accountId,
         discount_offer_id: 'credit-volume-v1',
       },
-      billing_details: { currency },
+      // 额度单建单前拿不到币种：币种是建单回包的会话给的。billing_details 是
+      // 带必填字段的对象，发一个空的 {} 会被上游按缺字段拒绝（HTTP 422），
+      // 所以没有币种时整键不发，而不是发空对象。
+      ...(currency ? { billing_details: { currency } } : {}),
       cancel_url: CHAT + '/settings/usage?tab=overview',
       checkout_appearance: 'light',
       checkout_source: 'chatgpt_web_merged',
@@ -1673,9 +1676,19 @@ export class ProtocolEngine {
       },
       async (capture) => {
         await this.assertActive();
-        const diagnostic = await executionOperation(this.control.signal, () =>
-          authorizeSentinel(this.context, flow, pageUrl, authorize, this.control.signal),
-        );
+        let diagnostic;
+        try {
+          diagnostic = await executionOperation(this.control.signal, () =>
+            authorizeSentinel(this.context, flow, pageUrl, authorize, this.control.signal),
+          );
+        } catch (error) {
+          // 桥的唯一网络路径就是本单代理：出口/上游类故障与控制台的"网络失败"同源。
+          // 标出来，重试才会换一条出口，而不是在同一个出口上再撞一次同样的桥报错。
+          const reason = String((error as any)?.runtimeDiagnostic?.reason || '');
+          if (['BRIDGE_PROXY_AGENT', 'UPSTREAM_TIMEOUT', 'UPSTREAM_UNAVAILABLE'].includes(reason))
+            this.context.proxyConnectionFailed = true;
+          throw error;
+        }
         capture({
           flow,
           ...diagnostic,

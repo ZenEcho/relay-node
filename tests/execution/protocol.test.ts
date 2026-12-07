@@ -970,7 +970,7 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
     // Replayed from the credit modal capture (chatgpt.com.har, 2026-12-03).
     const created = JSON.parse(create.body!);
     assert.deepEqual(Object.keys(created).sort(), [
-      'billing_details', 'cancel_url', 'checkout_appearance', 'checkout_source', 'checkout_ui_mode',
+      'cancel_url', 'checkout_appearance', 'checkout_source', 'checkout_ui_mode',
       'credit_purchase_data', 'entry_point', 'prefetch', 'purchase_attempt_id', 'supports_oaics_credit_modal',
       'supports_saved_payment_link',
     ]);
@@ -978,9 +978,9 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
     assert.deepEqual(created.credit_purchase_data, {
       quantity: 28, unit: 'credit', account_id: 'demo-account', discount_offer_id: 'credit-volume-v1',
     });
-    // The credit flow learns its currency from the created session, so the
-    // create call may carry no currency at all.
-    assert.ok(Object.keys(created.billing_details).length <= 1);
+    // 额度单在建单前拿不到币种（币种由建单回包的会话给出），而 billing_details
+    // 是带必填字段的对象：发空对象会被上游按缺字段拒绝（HTTP 422）。没有币种就整键不发。
+    assert.equal(created.billing_details, undefined);
     assert.equal(created.cancel_url, 'https://chatgpt.com/settings/usage?tab=overview');
     assert.equal(created.checkout_ui_mode, checkoutMode);
     assert.equal(created.checkout_source, 'chatgpt_web_merged');
