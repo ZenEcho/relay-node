@@ -29,9 +29,13 @@ const refreshedLoginSession = {
   account: { id: 'demo-account' },
   user: { id: 'demo-user', email: 'refreshed@example.invalid' },
 };
+const sessionFixtureTime = Math.floor(Date.now() / 1000);
 const ordinaryLoginSession = {
   ...refreshedLoginSession,
-  access_token: 'ordinary-session-access',
+  access_token: 'fixture.' + Buffer.from(JSON.stringify({
+    iat: sessionFixtureTime,
+    exp: sessionFixtureTime + 6 * 3600,
+  })).toString('base64url') + '.signature',
   sessionToken: 'ordinary-login-session',
 };
 
@@ -178,7 +182,7 @@ test('an invalid authenticated Session email falls back after the Session read a
 });
 
 for (const checkoutMode of ['custom', 'hosted'] as const) {
-  test(`${checkoutMode} uses the forced refresh response for the first checkout`, async () => {
+  test(`${checkoutMode} reads the Session before a needed forced refresh and uses the final response`, async () => {
     const result = await execute({
       checkoutMode,
       cdkPaymentCurrency: '-',
@@ -192,12 +196,17 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
     });
     assert.equal(result.finish.status, 'completed', result.finish.error);
     const reads = result.requests.filter((request) => new URL(request.url).pathname === '/api/auth/session');
-    assert.equal(reads.length, 1);
-    const [refresh] = reads;
+    assert.equal(reads.length, 2);
+    const [ordinary, refresh] = reads;
+    assert.equal(new URL(ordinary.url).search, '');
+    assert.equal(ordinary.method, 'GET');
+    assert.equal(ordinary.headers?.['cache-control'], 'no-cache');
+    assert.equal(ordinary.headers?.authorization, undefined);
     assert.equal(refresh.method, 'GET');
     assert.equal(new URL(refresh.url).searchParams.get('refresh'), 'true');
     assert.equal(refresh.headers?.['cache-control'], 'no-cache');
     assert.equal(refresh.headers?.authorization, undefined);
+    assert.equal(refresh.headers?.['x-openai-failed-access-token-iat'], String(sessionFixtureTime));
     for (const path of ['/accounts/check/', '/checkout_pricing_config/', '/payments/checkout']) {
       const request = result.requests.find((entry) => entry.url.includes(path))!;
       assert.ok(result.requests.indexOf(request) > result.requests.indexOf(refresh));
@@ -213,7 +222,6 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
 
 test('the forced pre-checkout Session refresh forwards the credential token iat', async () => {
   const iat = 1_700_000_000;
-  // 每次建单都强制刷新一次，所以这里用普通的长效令牌即可。
   const credentialAccessToken =
     'fixture.' +
     Buffer.from(JSON.stringify({ iat, exp: Math.floor(Date.now() / 1000) + 3600 })).toString('base64url') +
@@ -242,7 +250,7 @@ test('the forced pre-checkout Session refresh forwards the credential token iat'
   assert.equal(checkout.headers?.authorization, 'Bearer ' + refreshedLoginSession.access_token);
 });
 
-test('every checkout refreshes once and adopts the refreshed Session', async () => {
+test('a near-expiry submitted token still triggers forced refresh when the plain read is unusable', async () => {
   const iat = 1_700_000_000;
   const credentialAccessToken =
     'fixture.' +
@@ -268,7 +276,7 @@ test('every checkout refreshes once and adopts the refreshed Session', async () 
   assert.equal(result.finish.context.session.accessToken, refreshedLoginSession.access_token);
 });
 
-test('a credential token with more than a day left is not rotated again before checkout', async () => {
+test('a plain read with more than a day left replaces the submitted token without a forced refresh', async () => {
   const iat = Math.floor(Date.now() / 1000);
   const healthyToken =
     'fixture.' +
@@ -277,9 +285,10 @@ test('a credential token with more than a day left is not rotated again before c
   const result = await execute({
     demo: false,
     authorizer: boundAuthorizer,
-    credentialAccessToken: healthyToken,
+    credentialAccessToken: 'fixture.' + Buffer.from(JSON.stringify({ iat, exp: iat - 60 })).toString('base64url') + '.signature',
     credentialUserEmail: 'saved@example.invalid',
     hasLoginSession: true,
+    sessionResponse: { status: 200, data: { ...ordinaryLoginSession, access_token: healthyToken } },
     refreshResponse: { status: 200, data: refreshedLoginSession },
   });
   assert.equal(result.finish.status, 'completed', result.finish.error);
@@ -292,7 +301,12 @@ test('a credential token with more than a day left is not rotated again before c
   const checkout = result.requests.find((request) => request.url.endsWith('/payments/checkout'))!;
   assert.equal(checkout.headers?.authorization, 'Bearer ' + healthyToken);
   assert.equal(result.finish.context.session.accessToken, healthyToken);
-  assert.equal(result.finish.context.latestSession, undefined);
+  assert.equal(JSON.parse(result.finish.context.latestSession).accessToken, healthyToken);
+  assert.deepEqual(
+    result.requests.filter((request) => new URL(request.url).pathname === '/api/auth/session')
+      .map((request) => new URL(request.url).search),
+    [''],
+  );
   assert.ok(
     result.commands.some(
       (c) => c.action === 'step' && c.body.step.name === '建单前跳过强制刷新 · 令牌仍有效',
@@ -329,7 +343,7 @@ for (const [name, refreshResponse] of [
   ['an unconfirmed user', { status: 200, data: { ...refreshedLoginSession, user: {} } }],
   ['an expired Session', { status: 200, data: { ...refreshedLoginSession, expires: new Date(0).toISOString() } }],
 ] as const) {
-  test(`${name} during the forced Session refresh keeps the submitted Session and continues`, async () => {
+  test(`${name} during the forced Session refresh keeps the accepted plain Session and continues`, async () => {
     const result = await execute({
       demo: false,
       authorizer: boundAuthorizer,
@@ -338,17 +352,17 @@ for (const [name, refreshResponse] of [
       sessionResponse: { status: 200, data: ordinaryLoginSession },
       refreshResponse,
     });
-    // 刷新失败不再中断本单：沿用提交的 Session，会话真的无效时由后续建单请求报错。
     assert.equal(result.finish.status, 'completed', result.finish.error);
-    assert.equal(result.finish.context.session.accessToken, 'test-access');
+    assert.equal(result.finish.context.session.accessToken, ordinaryLoginSession.access_token);
     const sessionRequests = result.requests.filter((request) => new URL(request.url).pathname === '/api/auth/session');
-    assert.equal(sessionRequests.length, 1);
-    assert.equal(new URL(sessionRequests[0].url).searchParams.get('refresh'), 'true');
+    assert.equal(sessionRequests.length, 2);
+    assert.equal(new URL(sessionRequests[0].url).search, '');
+    assert.equal(new URL(sessionRequests[1].url).searchParams.get('refresh'), 'true');
     const checkout = result.requests.find((request) => request.url.endsWith('/payments/checkout'))!;
-    assert.equal(checkout.headers?.authorization, 'Bearer test-access');
+    assert.equal(checkout.headers?.authorization, 'Bearer ' + ordinaryLoginSession.access_token);
     assert.ok(
       result.commands.some(
-        (c) => c.action === 'step' && c.body.step.name === 'Session 刷新未成功 · 沿用提交的 Session',
+        (c) => c.action === 'step' && c.body.step.name === 'Session 强制刷新未成功',
       ),
     );
   });
@@ -356,7 +370,7 @@ for (const [name, refreshResponse] of [
 
 const rejectedLoginSession = {
   status: 200,
-  data: { ...ordinaryLoginSession, error: 'RefreshAccessTokenError' },
+  data: { ...ordinaryLoginSession, access_token: 'rejected-session-access', error: 'RefreshAccessTokenError' },
 };
 const cannotParseToken = {
   error: {
@@ -396,7 +410,7 @@ for (const { name, rejection, cookieResponse } of [
     assert.equal(failure?.body.step.errorDetail.code, 'SESSION_REVOKED');
     assert.deepEqual(result.requests.filter((request) => request.url.includes('/accounts/check/'))
       .map((request) => request.headers?.authorization), ['Bearer test-access', undefined]);
-    assert.equal(result.requests.filter((request) => request.url.endsWith('/api/auth/session')).length, 1);
+    assert.equal(result.requests.filter((request) => request.url.endsWith('/api/auth/session')).length, 2);
     assert.equal(result.requests.some((request) => request.method === 'POST'), false);
     assert.equal(result.commands.some((command) => command.action === 'card' || command.action === 'authorize'), false);
   });
@@ -411,7 +425,8 @@ test('an unparseable Bearer can recover a read with the current token for the sa
     credentialUserEmail: 'saved@example.invalid',
     hasLoginSession: true,
     refreshResponse: rejectedLoginSession,
-    sessionResponse: { status: 200, data: { ...ordinaryLoginSession, access_token: currentToken } },
+    sessionResponse: rejectedLoginSession,
+    recoverySessionResponse: { status: 200, data: { ...ordinaryLoginSession, access_token: currentToken } },
     accountResponse: (request) => request.headers?.authorization === 'Bearer test-access'
       ? { status: 401, data: cannotParseToken }
       : undefined,
@@ -506,6 +521,7 @@ async function execute(
     credentialUserEmail?: string;
     hasLoginSession?: boolean;
     sessionResponse?: Pick<HttpOutput, 'status' | 'data'>;
+    recoverySessionResponse?: Pick<HttpOutput, 'status' | 'data'>;
     refreshResponse?: Pick<HttpOutput, 'status' | 'data'>;
     refreshedUserEmail?: string;
     defaultBillingEmail?: string;
@@ -685,7 +701,8 @@ async function execute(
         return { status, headers: {}, body: JSON.stringify(data), data };
       }
       if (url.pathname === '/api/auth/session' && !url.search && options.sessionResponse) {
-        const { status, data } = options.sessionResponse;
+        const recovery = requests.some((request) => request.url.includes('/accounts/check/'));
+        const { status, data } = (recovery && options.recoverySessionResponse) || options.sessionResponse;
         return { status, headers: {}, body: JSON.stringify(data), data };
       }
       if (url.pathname === '/api/auth/session' && options.refreshedUserEmail) {
@@ -1435,7 +1452,7 @@ test('an unusual-activity checkout refusal retains the upstream diagnostic witho
   assert.equal(result.finish.status, 'failed');
   assert.equal(result.finish.error, 'HTTP 400：' + detail);
   assert.equal(result.requests.filter((r) => r.url.endsWith('/payments/checkout')).length, 1);
-  assert.equal(result.requests.filter((r) => new URL(r.url).pathname === '/api/auth/session').length, 1);
+  assert.equal(result.requests.filter((r) => new URL(r.url).pathname === '/api/auth/session').length, 2);
   assert.ok(!result.commands.some((c) => ['card', 'authorize'].includes(c.action)));
   assert.ok(!result.requests.some((r) => new URL(r.url).hostname === 'api.stripe.com'));
 });

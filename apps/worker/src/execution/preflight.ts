@@ -26,10 +26,43 @@ const CHECKOUT_PATH = '/backend-api/payments/checkout';
 // 因此只有令牌真的要到期时节点才续期；其余情况交给 401 token_expired 的反应式刷新。
 const FORCED_REFRESH_MIN_REMAINING_SECONDS = 24 * 60 * 60;
 
-// 建单前总是尝试刷新一次 Session：刷新成功就用刷新回来的会话（保证拿的是最新的
-// accessToken 与轮换后的 Cookie），刷新失败就沿用提交过来的 Session，不在这里判
-// 会话失效。真正无效的会话会在紧随其后的受保护请求（/backend-api/accounts/check
-// → 建单）上以 401 报错，那时再失败也不迟。
+async function saveCheckoutSession(services: ExecutionServices, session: any) {
+  const { context } = services;
+  context.session = { ...session, accessToken: session.accessToken || session.access_token };
+  context.accountId ||= session.account?.id || session.account?.account_id;
+  context.userId ||= session.user?.id;
+  // 连同传输已更新的 Cookie 一起落盘，后续失败也能回传本单的新会话。
+  stampLatestSession(context);
+  await services.checkpoint(context.phase || 'subscription_check');
+}
+
+async function readCheckoutSession(services: ExecutionServices) {
+  const { context, signal } = services;
+  const accountId =
+    context.accountId || context.session?.account?.id || context.session?.account?.account_id;
+  const userId = context.userId || context.session?.user?.id;
+  let session: any;
+  try {
+    session = await services.chat('读取登录 Session', '/api/auth/session', undefined, {
+      'cache-control': 'no-cache',
+    });
+    throwIfExecutionAborted(signal);
+    if (rejectedSessionRefresh(session) || !hasUsableAccessToken(session, 0)) return;
+    if (
+      session.expires != null &&
+      (typeof session.expires !== 'string' || !(Date.parse(session.expires) > Date.now()))
+    ) return;
+    if ((accountId && !(session.account?.id || session.account?.account_id)) || (userId && !session.user?.id))
+      return;
+    verifySessionIdentity({ ...context, accountId, userId }, session);
+  } catch {
+    throwIfExecutionAborted(signal);
+    return;
+  }
+  await saveCheckoutSession(services, session);
+}
+
+// 强制续期失败时保留当前会话，由后续受保护请求确认登录是否有效。
 async function refreshCheckoutSession(services: ExecutionServices) {
   const context = services.context;
   const submittedSession = context.session;
@@ -66,13 +99,12 @@ async function refreshCheckoutSession(services: ExecutionServices) {
     }
     context.session = adopted;
     await services.log({
-      name: 'Session 刷新未成功 · 沿用提交的 Session',
+      name: 'Session 强制刷新未成功',
       status: 'succeeded',
       category: 'event',
       response: {
         reason,
         accessTokenRemainingSeconds: accessTokenRemainingSeconds(context.session),
-        message: '强制刷新没有返回可用会话，继续使用提交过来的 Session；会话真的无效时由后续建单请求报错',
       },
     });
   };
@@ -123,13 +155,7 @@ async function refreshCheckoutSession(services: ExecutionServices) {
     await fallback(failure);
     return;
   }
-  context.session = { ...session, accessToken };
-  context.accountId ||= accountId;
-  context.userId ||= userId;
-  // 轮换后的令牌与 Cookie 立刻落盘：本单后面即使失败，控制台也能把新一代 Session
-  // 随失败回传后台，下一单不会再拿提交上来的旧快照去撞已作废的 refresh token。
-  stampLatestSession(context);
-  await services.checkpoint(context.phase || 'subscription_check');
+  await saveCheckoutSession(services, session);
 }
 
 // 充值没有"查询原账号订阅"这一步：死会话会一路拖到建单写请求才暴露，Sentinel
@@ -253,21 +279,30 @@ export async function preflightExecution(services: ExecutionServices) {
   const required = !services.context.proxyVerified;
   if (required) services.setStage('proxy_check');
   await sampleExecutionEgress(services, required);
-  const remainingSeconds = accessTokenRemainingSeconds(services.context.session);
-  const sessionTokenHealthy =
-    remainingSeconds !== undefined && remainingSeconds > FORCED_REFRESH_MIN_REMAINING_SECONDS;
   const refreshCandidate =
     services.assignment.paymentEnabled &&
     !services.assignment.demo &&
     !services.context.checkout &&
     hasChatgptSessionCookie(services.context.environment.cookies);
-  // 令牌还够用时不要主动续期：refresh token 一次性轮换，节点去抢只会把自己那份
-  // 换死。留下 skip 事件，日志里能看出这单为什么没有强制刷新。
-  const forceSessionRefresh = refreshCandidate && !sessionTokenHealthy;
-  if (forceSessionRefresh) {
-    // A forced refresh is an account check; attribute its failure there.
+  let forceSessionRefresh = false;
+  if (refreshCandidate) {
     services.setStage('subscription_check');
-    await refreshCheckoutSession(services);
+    await readCheckoutSession(services);
+    const remainingSeconds = accessTokenRemainingSeconds(services.context.session);
+    forceSessionRefresh =
+      remainingSeconds === undefined || remainingSeconds <= FORCED_REFRESH_MIN_REMAINING_SECONDS;
+    if (forceSessionRefresh) await refreshCheckoutSession(services);
+    else
+      await services.log({
+        name: '建单前跳过强制刷新 · 令牌仍有效',
+        status: 'succeeded',
+        category: 'event',
+        response: {
+          accessTokenRemainingSeconds: remainingSeconds,
+          thresholdSeconds: FORCED_REFRESH_MIN_REMAINING_SECONDS,
+          message: '当前 accessToken 仍够用，跳过强制续期',
+        },
+      });
   } else if (
     !services.context.session?.accessToken ||
     (!services.context.billingEmailBinding &&
@@ -277,17 +312,6 @@ export async function preflightExecution(services: ExecutionServices) {
     verifySessionIdentity(services.context, refreshed);
     services.context.session = refreshed;
   }
-  if (refreshCandidate && !forceSessionRefresh)
-    await services.log({
-      name: '建单前跳过强制刷新 · 令牌仍有效',
-      status: 'succeeded',
-      category: 'event',
-      response: {
-        accessTokenRemainingSeconds: remainingSeconds,
-        thresholdSeconds: FORCED_REFRESH_MIN_REMAINING_SECONDS,
-        message: '提交的 accessToken 仍够用，不再重复续期；过期或被吊销时由 401 恢复路径刷新',
-      },
-    });
   const { context, assignment } = services;
   const { run } = assignment;
   const { workflow } = run;
