@@ -1,3 +1,4 @@
+import { syncStripeCookies } from '../../../../packages/runtime/src/environment-profile.js';
 import { UpstreamError } from './http-utils.js';
 import { stripeDeviceEnvelope } from './stripe-client.js';
 import type { ExecutionServices } from './services.js';
@@ -77,6 +78,10 @@ export async function issueStripeDevice(services: ExecutionServices) {
     return;
   }
   context.stripeDevice = device;
+  // 铸出来的三元组必须同时落到 .stripe.com 的两个设备 Cookie 上：token 里提
+  // 一个设备号、Cookie 罐里是另一个，正是 Radar 读到的"陌生设备 + 已知卡"。
+  if (context.environment)
+    context.environment.cookies = syncStripeCookies(context.environment.cookies || [], device);
   await services.log({
     name: '登记本单 Stripe 设备',
     status: 'succeeded',

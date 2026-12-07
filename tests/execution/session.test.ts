@@ -115,7 +115,19 @@ test('Cookie-only credentials stamp the order device and filter unrelated domain
     { name: 'unrelated', value: 'omit', domain: 'other.example' },
   ]);
   assert.notEqual(context.environment.deviceId, 'original-browser-device');
-  assert.equal(context.environment.cookies.length, 2);
+  // 登录 Cookie 只剩本单的这一枚登录令牌与重盖过的设备 Cookie；Stripe 的设备
+  // Cookie 是环境自带的（见 environment-profile.ts），不算导入。
+  assert.equal(
+    context.environment.cookies.filter((c) => c.domain.replace(/^\./, '') === 'chatgpt.com').length,
+    2,
+  );
+  assert.deepEqual(
+    context.environment.cookies
+      .filter((c) => c.domain === '.stripe.com')
+      .map((c) => c.name)
+      .sort(),
+    ['__stripe_mid', '__stripe_sid'],
+  );
   assert.equal(
     context.environment.cookies.find((c) => c.name === 'oai-did')?.value,
     context.environment.deviceId,

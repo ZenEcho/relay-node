@@ -12,6 +12,7 @@ export * from './apps/worker/src/runtime/release.js';
 export * from './packages/runtime/src/security.js';
 export * from './packages/runtime/src/audit.js';
 export * from './packages/runtime/src/environment.js';
+export * from './packages/runtime/src/environment-profile.js';
 export * from './packages/runtime/src/egress.js';
 export * from './packages/runtime/src/system-metrics.js';
 export type * from './contracts.js';

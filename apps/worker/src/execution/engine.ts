@@ -64,6 +64,7 @@ import {
   paymentElementAttribution,
   paymentUserAgent,
   stripeDeviceIds,
+  stripeHeaders,
   STRIPE_VERSION,
 } from './stripe-client.js';
 import { authorizeSentinel, consumeSentinel, type SentinelGrant } from './sentinel.js';
@@ -633,7 +634,9 @@ export class ProtocolEngine {
               ? '/backend-api/accounts/check/{version}'
               : path.split('?')[0],
           }),
-      'oai-language': 'en-US',
+      // 语言头必须与浏览器语言同源：oai-language 说 en-US 而 Accept-Language
+      // 是 ja-JP 的请求，是风控能直接读到的自相矛盾。
+      'oai-language': c.environment.locale || 'en-US',
       'sec-fetch-site': 'same-origin',
       'sec-fetch-mode': 'cors',
       'sec-fetch-dest': 'empty',
@@ -696,7 +699,7 @@ export class ProtocolEngine {
       originator: 'Codex Browser',
       'oai-device-id': c.environment.deviceId,
       'oai-did': c.environment.deviceId,
-      'oai-language': 'en-US',
+      'oai-language': c.environment.locale || 'en-US',
       'x-openai-checkout-source': 'chatgpt_web_merged',
       'x-openai-codex-window-type': 'browser',
       'x-openai-rate-limit-join-workspace': '1',
@@ -1014,6 +1017,9 @@ export class ProtocolEngine {
           'cache-control': 'no-cache',
           pragma: 'no-cache',
           dnt: '1',
+          // Stripe 侧的环境描述：与 token/confirm 里提的 build 同源，描述
+          // 的就是本单那台设备。
+          ...stripeHeaders(this.context),
           ...(this.context.snapshot?.stripe_account || this.context.stripeAccount
             ? {
                 'Stripe-Account':

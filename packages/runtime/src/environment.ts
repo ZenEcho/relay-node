@@ -1,5 +1,17 @@
-import { randomInt, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Environment } from '../../contracts/src/execution.js';
+import {
+  acceptLanguage,
+  countrySettings,
+  createDeviceProfile,
+  type DeviceProfile,
+  httpProfile,
+  paymentProfile,
+  stripeCookies,
+  stripeProfile,
+  userAgentFor,
+} from './environment-profile.js';
+
 // Wire order captured from a real Chrome 158 here (local HTTP/2 listener, XHR
 // and cross-origin fetch): request-set headers first, then the browser block.
 // Chrome's own sequence is not the classic alphabetical-looking one older
@@ -24,7 +36,7 @@ const CHROME_HEADER_ORDER = [
   'priority',
 ];
 // Headers the caller sets (authorization, x-openai-*, oai-*) lead the batch in
-// every capture. `content-length` never reaches the header map because the
+// every capture. 'content-length' never reaches the header map because the
 // transport derives it from the body, but it still holds the first slot.
 export function chromeHeaderOrder(names: string[]): string[] {
   const present = new Set(names.map((name) => name.toLowerCase()));
@@ -36,100 +48,60 @@ export function chromeHeaderOrder(names: string[]): string[] {
   const tail = browserBlock === -1 ? ordered.slice(1) : ordered.slice(browserBlock);
   return [...head, ...custom, ...tail];
 }
-// A PH exit that reports UTC, en-GB, or a 1366×768 laptop is the mismatch that
-// payment risk models score as "paid by someone who is not where they claim".
-// Keep the browser block on the same country as the exit.
-const TIME_ZONES: Record<string, string> = {
-  PH: 'Asia/Manila',
-  US: 'America/New_York',
-  CA: 'America/Toronto',
-  GB: 'Europe/London',
-  AU: 'Australia/Sydney',
-  NZ: 'Pacific/Auckland',
-  JP: 'Asia/Tokyo',
-  KR: 'Asia/Seoul',
-  SG: 'Asia/Singapore',
-  MY: 'Asia/Kuala_Lumpur',
-  TH: 'Asia/Bangkok',
-  ID: 'Asia/Jakarta',
-  VN: 'Asia/Ho_Chi_Minh',
-  IN: 'Asia/Kolkata',
-  HK: 'Asia/Hong_Kong',
-  TW: 'Asia/Taipei',
-  BR: 'America/Sao_Paulo',
-  MX: 'America/Mexico_City',
-  AR: 'America/Argentina/Buenos_Aires',
-  CL: 'America/Santiago',
-  CO: 'America/Bogota',
-  TR: 'Europe/Istanbul',
-  ZA: 'Africa/Johannesburg',
-  NG: 'Africa/Lagos',
-  EG: 'Africa/Cairo',
-  AE: 'Asia/Dubai',
-  SA: 'Asia/Riyadh',
-  IL: 'Asia/Jerusalem',
-  DE: 'Europe/Berlin',
-  FR: 'Europe/Paris',
-  ES: 'Europe/Madrid',
-  IT: 'Europe/Rome',
-  NL: 'Europe/Amsterdam',
-  PL: 'Europe/Warsaw',
-  SE: 'Europe/Stockholm',
-  CH: 'Europe/Zurich',
-  IE: 'Europe/Dublin',
-  PT: 'Europe/Lisbon',
-  CZ: 'Europe/Prague',
-  RO: 'Europe/Bucharest',
-};
-// Windows desktops in this market: one of these, never a mobile frame.
-const WINDOWS_VIEWPORTS = [
-  { screen: { width: 1920, height: 1080 }, viewport: { width: 1536, height: 864, dpr: 1 } },
-  { screen: { width: 1920, height: 1080 }, viewport: { width: 1920, height: 969, dpr: 1 } },
-  { screen: { width: 1536, height: 864 }, viewport: { width: 1536, height: 730, dpr: 1.25 } },
-  { screen: { width: 2560, height: 1440 }, viewport: { width: 1536, height: 826, dpr: 1 } },
-  { screen: { width: 1366, height: 768 }, viewport: { width: 1366, height: 657, dpr: 1 } },
-];
-export function createEnvironment(country: string, proxyUrl: string): Environment {
-  // Keep new environments on the newest profile supported by the transport.
-  // Random legacy Chrome profiles can challenge the same valid credentials.
-  const major = '146',
-    userAgent = `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${major}.0.0.0 Safari/537.36`;
-  const frames = WINDOWS_VIEWPORTS[randomInt(WINDOWS_VIEWPORTS.length)];
+
+/**
+ * 一次执行的环境 = 一台设备（按账号冻结）+ 这一单的出口与会话。
+ *
+ * 传 device 就复用它的设备层：同一个 deviceId、同一对 Stripe muid/guid、同一
+ * 组屏幕/GPU/语言/时区。只有三样东西每次新生成：环境的 id（日志与 proxy
+ * session 的主键）、Stripe 的 __stripe_sid（30 分钟的会话号）、以及出口本身。
+ * 不传 device 才新建一台（控制台首次见到这个账号时用）。
+ */
+export function createEnvironment(
+  country: string,
+  proxyUrl: string,
+  device?: DeviceProfile,
+): Environment {
+  const settings = countrySettings(country);
+  // 语言/时区跟设备走，不跟订单国家走：一台马尼拉的笔记本不会因为买了一张
+  // 美国单就变成纽约时间。订单国家与设备市场不一致是要显式报出来的事。
+  const profile = device || createDeviceProfile(settings.code, 'windows');
+  const userAgent = userAgentFor(profile.platform);
+  const http = httpProfile(settings, userAgent, profile.platform);
+  const stripeIds = {
+    guid: profile.stripeGuid,
+    muid: profile.stripeMuid,
+    // 会话号每次执行新铸：Stripe.js 本来就在每次会话开始时换 __stripe_sid。
+    sid: randomUUID(),
+  };
   return {
     id: randomUUID(),
-    profile: `chrome_${major}`,
+    profile: http.profile,
+    platform: profile.platform,
     userAgent,
-    country,
+    country: settings.code,
     proxyUrl,
     networkMode: proxyUrl ? 'proxy' : 'direct',
-    deviceId: randomUUID(),
-    locale: 'en-US',
-    languages: ['en-US', 'en'],
-    timezone: TIME_ZONES[country.toUpperCase()] || 'UTC',
-    screen: frames.screen,
-    viewport: frames.viewport,
-    // Stripe.js stores its device identifiers as canonical UUIDs in
-    // __stripe_mid/__stripe_sid and replays them verbatim. A bare 32-hex string
-    // is not the same id, so the payment method would describe a device Stripe
-    // has never seen even when the rest of the environment is unchanged.
-    stripeIds: {
-      guid: randomUUID(),
-      muid: randomUUID(),
-      sid: randomUUID(),
-    },
-    cookies: [],
+    deviceId: profile.deviceId,
+    locale: profile.locale,
+    languages: profile.languages,
+    timezone: profile.timezone,
+    screen: profile.screen,
+    viewport: profile.viewport,
+    stripeIds,
+    cookies: stripeCookies(stripeIds),
     headers: {
-      'user-agent': userAgent,
-      'accept-language': 'en-US,en;q=0.9',
-      'sec-ch-ua': `"Chromium";v="${major}", "Google Chrome";v="${major}", "Not-A.Brand";v="99"`,
-      'sec-ch-ua-mobile': '?0',
-      'sec-ch-ua-platform': '"Windows"',
-      // Chrome 123+ always advertises zstd. Without it the claimed version and
-      // the advertised codecs disagree, and the transport's own default is the
-      // older "gzip, deflate, br".
-      'accept-encoding': 'gzip, deflate, br, zstd',
-      // Chrome sends this on every fetch/XHR; it is part of the observed batch.
+      ...http.lowEntropyHints,
+      'accept-language': acceptLanguage(profile.languages),
+      // Chrome 123+ 总是声明 zstd。缺了它，声明的版本和编解码器就对不上，
+      // 而 transport 自己的默认值是更老的 "gzip, deflate, br"。
+      'accept-encoding': http.acceptEncoding,
+      // Chrome 每个 fetch/XHR 都发这枚；它属于抓到的那个请求批次。
       priority: 'u=1, i',
     },
+    http,
+    system: profile.system,
+    payment: paymentProfile(settings),
+    stripe: stripeProfile(),
   };
 }

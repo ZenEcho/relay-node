@@ -1,5 +1,6 @@
 import { trace } from '../../../../packages/runtime/src/audit.js';
 import { redact } from '../../../../packages/rules/src/privacy.js';
+import { accountCheckPath } from './http-utils.js';
 import { verifySessionIdentity } from './credentials.js';
 import { stampLatestSession } from './session-refresh.js';
 import type { ExecutionServices } from './services.js';
@@ -117,7 +118,7 @@ export async function cleanupExecution(services: ExecutionServices) {
       try {
         const accountInfo = await chat(
           '核验刷新后的原账号',
-          '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
+          accountCheckPath(services.context.environment.timezone),
         );
         const accounts = Object.values(accountInfo.accounts || {}) as any[];
         if (

@@ -1,10 +1,15 @@
 import { isIPv6 } from 'node:net';
 import { observeEgress } from '../../../../packages/runtime/src/egress.js';
+import {
+  countrySettings,
+  describeEnvironment,
+  paymentIssues,
+} from '../../../../packages/runtime/src/environment-profile.js';
 import { digest } from '../../../../packages/runtime/src/security.js';
 import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
 import { bindBillingEmail, selectBillingEmail } from '../../../../packages/rules/src/billing-email.js';
 import { hasChatgptSessionCookie, verifySessionIdentity } from './credentials.js';
-import { UpstreamError } from './http-utils.js';
+import { UpstreamError, accountCheckPath } from './http-utils.js';
 import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 import {
   tokenClaims,
@@ -166,7 +171,7 @@ async function verifyCreditSession(services: ExecutionServices) {
   if (assignment.demo) return;
   const info = await services.chat(
     '建单前核验本单账号',
-    '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
+    accountCheckPath(context.environment.timezone),
   );
   const accounts = Object.values((info?.accounts || {}) as Record<string, any>);
   const expectedAccountId =
@@ -352,6 +357,30 @@ export async function preflightExecution(services: ExecutionServices) {
       });
   } else bindBillingEmail(services.context, 'chatgpt');
   services.assignment.billing = services.context.billing || undefined;
+  // 四层环境自检：账单国家/邮编/电话/姓名是否与出口国家、币种同源。一致时不
+  // 记录，不一致时留下具体哪一层对不上——否则一次 400 只有一句 unusual activity。
+  const settings = countrySettings(context.environment.country);
+  const environmentIssues = paymentIssues(context.billing, settings);
+  if (environmentIssues.length)
+    await services.log({
+      name: '账单与环境不一致',
+      status: 'pending',
+      category: 'event',
+      response: {
+        environment: describeEnvironment(context.environment),
+        billing: context.billing
+          ? {
+              country: context.billing.country,
+              postalCode: context.billing.postalCode,
+              phone: context.billing.phone,
+              state: context.billing.state,
+            }
+          : null,
+        currency: settings.currency,
+        issues: environmentIssues,
+      },
+      error: environmentIssues.join('；'),
+    });
   if (credits) {
     // 受保护的账号读取排在 Sentinel 授权与建单之前：会话死在这里，而不是死在付款路径上。
     await verifyCreditSession(services);
@@ -367,7 +396,7 @@ export async function preflightExecution(services: ExecutionServices) {
     services.setStage('subscription_check');
     const info = await services.chat(
       '查询原账号订阅',
-      '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
+      accountCheckPath(context.environment.timezone),
     );
     const accounts = Object.values(info.accounts || {}) as any[];
     const accessToken = context.session?.accessToken || context.session?.access_token;

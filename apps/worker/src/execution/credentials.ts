@@ -1,4 +1,5 @@
 import type { Cookie, RuntimeContext } from '../../../../packages/contracts/src/execution.js';
+import { syncStripeCookies } from '../../../../packages/runtime/src/environment-profile.js';
 
 export function hasChatgptSessionCookie(cookies: Cookie[]) {
   return cookies.some(
@@ -121,6 +122,12 @@ export function loadCredential(context: RuntimeContext) {
       path: '/',
       secure: true,
     });
+  // Session 导入会整体替换 Cookie 罐，Stripe 的两个设备 Cookie 要跟着补回来：
+  // 付款请求以"没有 __stripe_mid 的设备"出现时，Radar 读到的是陌生设备 + 已知卡。
+  context.environment.cookies = syncStripeCookies(
+    context.environment.cookies,
+    context.environment.stripeIds,
+  );
   // Commit only after validation; a rejected import must not skip validation
   // on a later attempt through the early-return guard above.
   context.session = session;

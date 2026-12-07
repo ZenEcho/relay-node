@@ -1,6 +1,7 @@
 import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
 import { throwIfExecutionAborted } from '../../../../packages/runtime/src/cancellation.js';
 import { hasChatgptSessionCookie, verifySessionIdentity } from './credentials.js';
+import { accountCheckPath } from './http-utils.js';
 import type { ExecutionServices } from './services.js';
 
 // NextAuth reports a rejected refresh as HTTP 200 with an `error` field while
@@ -143,7 +144,7 @@ export async function refreshExpiredAccessToken(
     context.session = nextSession;
     const info = await chat(
       '核验刷新后的原账号',
-      '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
+      accountCheckPath(context.environment.timezone),
     );
     throwIfExecutionAborted(signal);
     const accounts = Object.values(info?.accounts || {}) as any[];

@@ -1,5 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { RuntimeContext } from '../../../../packages/contracts/src/execution.js';
+import {
+  browserTimezoneOffset,
+  STRIPE_API_VERSION,
+  STRIPE_JS_BUILD,
+} from '../../../../packages/runtime/src/environment-profile.js';
 
 const CHAT = 'https://chatgpt.com';
 // Stripe.js stamps its build salt (`//! STRIPE_JS_BUILD_SALT`) into the bundle
@@ -10,11 +15,10 @@ const CHAT = 'https://chatgpt.com';
 // Refresh with:
 //   curl -s https://js.stripe.com/v3/ | grep -o 'STRIPE_JS_BUILD_SALT [a-f0-9]*'
 // Observed 2026-12-03 (the loader also advertises stripe-js-v3/<same salt>).
-export const PINNED_STRIPE_JS_BUILD = 'a085eabb77';
+export const PINNED_STRIPE_JS_BUILD = STRIPE_JS_BUILD;
 
 /** 每一次 Stripe 写请求都带的 API 版本（作为表单字段 _stripe_version 提交）。 */
-export const STRIPE_VERSION =
-  '2025-03-31.basil; checkout_server_update_beta=v1; checkout_manual_approval_preview=v1';
+export const STRIPE_VERSION = STRIPE_API_VERSION;
 
 /**
  * Stripe.js payment-user-agent for the Payment Element with a deferred intent.
@@ -89,22 +93,48 @@ export function stripeDeviceEnvelope(context: RuntimeContext, now = Date.now()):
     sr: [screen.width, screen.height],
     vp: [viewport.width, viewport.height],
     dpr: viewport.dpr,
+    // 系统层：同一份环境里 CPU/内存/色深/触点数与 GPU 必须互相说得通。留空
+    // 的话 m.stripe.com 收到的是一条"没有硬件"的浏览器记录，而付款请求又
+    // 声明了同一台设备。
+    ...(environment.system
+      ? {
+          hc: environment.system.hardwareConcurrency,
+          dm: environment.system.deviceMemory,
+          cd: environment.system.colorDepth,
+          pd: environment.system.pixelDepth,
+          touch: environment.system.maxTouchPoints,
+          gpu: environment.system.webgl.renderer,
+          fonts: environment.system.fonts.count,
+          conn: environment.system.connection.effectiveType,
+        }
+      : {}),
+    ...(environment.http ? { ch: environment.http.fullVersion, alpn: environment.http.alpn.join(',') } : {}),
   };
 }
 
-function browserTimezoneOffset(timeZone: string, now: number): number {
-  try {
-    const parts = new Intl.DateTimeFormat('en-US', { timeZone, timeZoneName: 'longOffset' }).formatToParts(
-      new Date(now),
-    );
-    const name = parts.find((part) => part.type === 'timeZoneName')?.value || '';
-    const match = /^GMT([+-])(\d{2}):?(\d{2})?$/.exec(name);
-    if (!match) return 0;
-    const minutes = Number(match[2]) * 60 + Number(match[3] || 0);
-    return match[1] === '-' ? minutes : -minutes;
-  } catch {
-    return 0;
-  }
+/**
+ * X-Stripe-Client-User-Agent：Stripe.js 在自家每个请求上报告的客户端描述。
+ * 它和 payment_user_agent 是两个字段，缺一个就是"Stripe.js 不会发出的形状"。
+ */
+export function stripeClientUserAgent(environment: RuntimeContext['environment']): string {
+  const system = environment?.system;
+  return JSON.stringify({
+    name: 'stripe.js',
+    version: '3',
+    lang: 'js',
+    publisher: 'stripe',
+    uname: environment?.userAgent || '',
+    platform: system ? system.osName + ' / ' + system.architecture + '_' + system.bitness : 'Windows',
+    device: system ? (system.maxTouchPoints > 0 ? 'mobile' : 'desktop') : 'desktop',
+    app: null,
+  });
+}
+
+/** 发往 api.stripe.com 的客户端头：与 token/confirm 里提的 build 同源。 */
+export function stripeHeaders(context: RuntimeContext): Record<string, string> {
+  return {
+    'x-stripe-client-user-agent': stripeClientUserAgent(context.environment),
+  };
 }
 
 /**

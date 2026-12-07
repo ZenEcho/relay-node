@@ -30,6 +30,53 @@ export type Cookie = {
   sameSite?: string;
   expires?: number;
 };
+// 环境分四层，每层都是一组必须同源的事实（见 runtime/environment-profile.ts）：
+// http 是握手与请求形状，system 是浏览器自报的系统，payment 是这笔钱的国家与
+// 币种，stripe 是 Stripe.js 的 build 与设备 Cookie 作用域。分层是为了让校验点
+// 能指名哪一层对不上，而不是笼统地"指纹不一致"。
+export type EnvironmentHttpProfile = {
+  profile: string;
+  major: string;
+  fullVersion: string;
+  alpn: string[];
+  acceptEncoding: string;
+  acceptLanguage: string;
+  lowEntropyHints: Record<string, string>;
+  highEntropyHints: Record<string, string>;
+};
+export type EnvironmentSystemProfile = {
+  platform: string;
+  osName: string;
+  uaPlatformVersion: string;
+  architecture: string;
+  bitness: string;
+  wow64: boolean;
+  hardwareConcurrency: number;
+  deviceMemory: number;
+  colorDepth: number;
+  pixelDepth: number;
+  maxTouchPoints: number;
+  webgl: { vendor: string; renderer: string };
+  fonts: { set: string; count: number };
+  connection: { effectiveType: string; rtt: number; downlink: number; saveData: boolean };
+  doNotTrack: null;
+  pdfViewer: boolean;
+  plugins: number;
+};
+export type EnvironmentPaymentProfile = {
+  country: string;
+  currency: string;
+  locale: string;
+  phonePrefix: string;
+  postalPattern: string;
+  postalSample: string;
+  postalOptional: boolean;
+};
+export type EnvironmentStripeProfile = {
+  jsBuild: string;
+  apiVersion: string;
+  cookieScope: string;
+};
 export type Environment = {
   id: string;
   profile: string;
@@ -46,9 +93,17 @@ export type Environment = {
   locale?: string;
   languages?: string[];
   timezone?: string;
-  screen?: { width: number; height: number };
+  screen?: { width: number; height: number; availWidth?: number; availHeight?: number };
   viewport?: { width: number; height: number; dpr: number };
   cookies: Cookie[];
+  // 四层环境快照。缺省时调用方回落到 headers/locale 等旧字段，所以旧检查点
+  // 恢复后仍能跑，只是没有分层校验。
+  // 设备层：按账号冻结，跨单复用；订单里只记录它的摘要。
+  platform?: 'windows' | 'macos';
+  http?: EnvironmentHttpProfile;
+  system?: EnvironmentSystemProfile;
+  payment?: EnvironmentPaymentProfile;
+  stripe?: EnvironmentStripeProfile;
 };
 // 升级单的报价与绑卡状态。控制台凭 amountMinor/currency 计算开卡额度，所以
 // upgrade_quote_ready 检查点必须晚于这些字段落盘、早于请求卡片。

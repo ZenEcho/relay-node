@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { UpstreamError } from '../../apps/worker/src/execution/http-utils.js';
 import { issueStripeDevice } from '../../apps/worker/src/execution/stripe-device.js';
+import { createEnvironment } from '../../packages/runtime/src/environment.js';
 
 const ISSUED = {
   muid: '9a1e85d3-07b3-457e-9b94-a363e3b27e52290126',
@@ -99,4 +100,21 @@ test('a transport failure never blocks the payment path', async () => {
   assert.equal(f.context.stripeDevice, undefined);
   assert.equal(f.logs.at(-1).status, 'failed');
   assert.match(f.logs.at(-1).error, /未能向 m\.stripe\.com 登记/);
+});
+
+test('the minted device rewrites the Stripe cookies the confirmation token will name', async () => {
+  const f = fixture();
+  f.context.environment = createEnvironment('PH', '');
+  const before = f.context.environment.stripeIds.muid;
+  const device = await issueStripeDevice(f.services);
+  assert.deepEqual(device, ISSUED);
+  const mid = f.context.environment.cookies.find((cookie: any) => cookie.name === '__stripe_mid');
+  const sid = f.context.environment.cookies.find((cookie: any) => cookie.name === '__stripe_sid');
+  assert.equal(mid.value, ISSUED.muid);
+  assert.notEqual(mid.value, before);
+  assert.equal(sid.value, ISSUED.sid);
+  assert.equal(
+    f.context.environment.cookies.filter((cookie: any) => cookie.name === '__stripe_mid').length,
+    1,
+  );
 });

@@ -1,5 +1,5 @@
 import { reconcileHostedCheckout } from './hosted-checkout.js';
-import { form } from './http-utils.js';
+import { accountCheckPath, form } from './http-utils.js';
 import type { ExecutionServices } from './services.js';
 import { paymentIntentFromResponse } from './intent-binding.js';
 import { creditQuantity } from '../../../../packages/rules/src/plans.js';
@@ -155,7 +155,7 @@ export async function reconcilePayment(services: ExecutionServices) {
     ) {
       const info = await services.chat(
         '复核商户拒绝后的原账号订阅',
-        '/backend-api/accounts/check/v4-2023-04-27?timezone_offset_min=-480',
+        accountCheckPath(services.context.environment.timezone),
       );
       const selected = (Object.values(info.accounts || {}) as any[]).find(
         (account) => (account.account?.account_id || account.account?.id) === services.context.accountId,
