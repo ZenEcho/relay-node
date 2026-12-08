@@ -15,6 +15,8 @@ import { selfTest, type InstanceConfig } from './runtime/manager.js';
 import { HttpController } from './runtime/controller.js';
 import { normalizeConsoleOrigin } from '../../../packages/rules/src/origin.js';
 import { NODE_PROTOCOL_VERSION } from '../../../packages/contracts/src/node-control.js';
+import { findSdkBrowser } from './browser/configuration.js';
+import { provisionSdkEnvironment, registerSdkProvisioning, uninstallSdkEnvironment } from './runtime/sdk-provisioning.js';
 import { displayStatus } from './runtime/status-display.js';
 const exec = promisify(execFile);
 const releaseRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../../..');
@@ -138,6 +140,7 @@ async function install() {
   if (old) {
     if (old.consoleUrl !== config.consoleUrl || old.token !== config.token)
       throw new Error('实例已存在；请从菜单暂停并更换对接，或使用新的实例名');
+    if (process.platform === 'linux' && !process.env.RELAY_NODE_NO_SERVICE) await registerSdkProvisioning(instance);
     console.log('实例已存在，配置已保留。');
     return;
   }
@@ -151,6 +154,15 @@ async function install() {
     inFlightCount: 0,
     runtimeState: 'starting',
   });
+  const account = 'relay-' + instance;
+  if (process.platform === 'linux' && !process.env.RELAY_NODE_NO_SERVICE) {
+    try {
+      await exec('id', ['-u', account]);
+    } catch {
+      await exec('useradd', ['--system', '--home-dir', root, '--shell', '/usr/sbin/nologin', account]);
+    }
+    await registerSdkProvisioning(instance);
+  }
   await mkdir(base, { recursive: true, mode: 0o755 });
   await chmod(base, 0o755);
   await mkdir(root, { recursive: true, mode: 0o700 });
@@ -171,12 +183,6 @@ async function install() {
     return;
   }
   if (process.platform === 'linux') {
-    const account = 'relay-' + instance;
-    try {
-      await exec('id', ['-u', account]);
-    } catch {
-      await exec('useradd', ['--system', '--home-dir', root, '--shell', '/usr/sbin/nologin', account]);
-    }
     await exec('chown', ['-R', account + ':' + account, root]);
     const unit = `[Unit]\nDescription=Relay Node ${instance}\nAfter=network-online.target\nWants=network-online.target\n[Service]\nType=simple\nUser=${account}\nExecStart=/bin/sh "${root}/launcher.sh" "${root}"\nRestart=always\nRestartSec=3\nTimeoutStopSec=infinity\nUMask=0077\nNoNewPrivileges=true\n[Install]\nWantedBy=multi-user.target\n`;
     await writeFile(`/etc/systemd/system/relay-node-${instance}.service`, unit);
@@ -201,6 +207,38 @@ async function install() {
     `安装完成：${instance}，版本 ${manifest.version}。已注册自动启动服务；运行 relay-node 打开管理菜单。`,
   );
 }
+async function manageSdkEnvironment(root: string, name: string, action: 'install_sdk' | 'uninstall_sdk') {
+  if (process.platform !== 'linux') throw new Error('此系统需要手动管理 Chrome 或 Chromium');
+  if (action === 'install_sdk') {
+    const { officialSdk } = await jsonFile<InstanceConfig>(join(root, 'config.json'));
+    const configured = officialSdk?.executablePath;
+    let browser = await findSdkBrowser(configured).catch(() => undefined);
+    if (!browser) {
+      if (configured) throw new Error('请修正 officialSdk.executablePath 指定的浏览器路径');
+      await registerSdkProvisioning(name);
+      await provisionSdkEnvironment(name);
+      browser = await findSdkBrowser();
+    }
+    await exec('runuser', ['-u', 'relay-' + name, '--', 'test', '-x', browser]).catch(() => {
+      throw new Error('节点服务用户无法执行所选 Chrome/Chromium，请检查浏览器路径和权限');
+    });
+    console.log('SDK 环境已就绪。');
+    return;
+  }
+  if ((await ask('卸载 Relay 安装的浏览器？[y/N] ')).toLowerCase() !== 'y') return;
+  const current = await manage(root, name, { action: 'status' });
+  if (
+    !current.connected ||
+    current.control?.desiredState !== 'paused' ||
+    current.blockers?.length ||
+    current.inFlightCount ||
+    updateActive(current.control?.update)
+  ) {
+    throw new Error('请保持节点在线，暂停接单并等待原订单和更新结束后卸载 SDK 环境');
+  }
+  const { stdout } = await uninstallSdkEnvironment(name);
+  if (stdout.trim()) console.log(stdout.trim());
+}
 async function menu() {
   await mkdir(base, { recursive: true });
   const instances = (await readdir(base, { withFileTypes: true }))
@@ -214,15 +252,18 @@ async function menu() {
   const name = instances[Number(selection) - 1];
   if (!name) throw new Error('实例不存在');
   const root = join(base, name);
+  const sdkMenu = process.platform === 'linux' ? '\n9. 安装 SDK 环境\n10. 卸载 SDK 环境' : '';
   for (;;) {
     console.log(
-      `\n当前实例：${name}\n1. 查看状态与版本\n2. 开始接单\n3. 暂停接单\n4. 对接/更换控制台\n5. 检查并自动更新\n6. 取消等待更新\n7. 查看最近日志\n8. 切换/新增实例\n0. 退出`,
+      `\n当前实例：${name}\n1. 查看状态与版本\n2. 开始接单\n3. 暂停接单\n4. 对接/更换控制台\n5. 检查并自动更新\n6. 取消等待更新\n7. 查看最近日志\n8. 切换/新增实例${sdkMenu}\n0. 退出`,
     );
     const action = await ask('请选择：');
     if (action === '0') return;
     if (action === '8') return menu();
     try {
-      if (action === '7') {
+      if (sdkMenu && (action === '9' || action === '10')) {
+        await manageSdkEnvironment(root, name, action === '9' ? 'install_sdk' : 'uninstall_sdk');
+      } else if (action === '7') {
         if (process.platform === 'linux')
           console.log(
             (await exec('journalctl', ['-u', `relay-node-${name}.service`, '-n', '60', '--no-pager'])).stdout,
@@ -289,10 +330,21 @@ try {
     });
     await switchCurrent(root, upgrade.previous);
   } else if (process.argv[2] === 'install') await install();
-  else if (process.argv[2] === '--instance') {
+  else if (process.argv[2] === 'install-sdk-service') {
+    if (process.platform !== 'linux' || process.argv[3] !== '--instance')
+      throw new Error('SDK 环境服务需要 Linux 和 --instance 参数');
+    const name = instanceName(process.argv[4] || '');
+    await exec('systemctl', ['cat', `relay-node-${name}.service`]).catch(() => {
+      throw new Error(`未找到节点实例 ${name}`);
+    });
+    await registerSdkProvisioning(name);
+    console.log(`已启用 ${name} 的 SDK 环境自动补齐。`);
+  } else if (process.argv[2] === '--instance') {
     const name = instanceName(process.argv[3]),
       action = process.argv[4] || 'status';
-    console.log(JSON.stringify(await manage(join(base, name), name, { action }), null, 2));
+    const root = join(base, name);
+    if (action === 'install_sdk' || action === 'uninstall_sdk') await manageSdkEnvironment(root, name, action);
+    else console.log(JSON.stringify(await manage(root, name, { action }), null, 2));
   } else await menu();
 } catch (error) {
   console.error('操作失败：' + (error as Error).message);

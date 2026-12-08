@@ -1,4 +1,4 @@
-import { access, constants } from 'node:fs/promises';
+import { access, constants, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -77,7 +77,7 @@ export async function findSdkBrowser(configured?: string) {
     if (!path.startsWith('/')) continue;
     try {
       await access(path, constants.X_OK);
-      return path;
+      if ((await stat(path)).isFile()) return path;
     } catch {}
   }
   throw Object.assign(new Error('官方 SDK 环境需要 Chrome/Chromium，请安装或配置 officialSdk.executablePath'), {

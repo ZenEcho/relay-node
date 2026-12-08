@@ -44,6 +44,16 @@ async function fixture(root: string) {
     `#!/usr/bin/env node\nimport readline from 'node:readline';readline.createInterface({input:process.stdin}).on('line',line=>{const message=JSON.parse(line);console.log(JSON.stringify({id:message.id}));});\n`,
     { mode: 0o755 },
   );
+  const referencePath = join(release, 'runtime/reference-sentinel');
+  await mkdir(join(referencePath, 'node_modules/undici'), { recursive: true });
+  for (const name of [
+    'sentinel_bridge.js',
+    'sentinel_bootstrap.js',
+    'sentinel_sdk.js',
+    'sentinel_curl_fetch.py',
+    'node_modules/undici/index.js',
+  ])
+    await writeFile(join(referencePath, name), '\n');
   return release;
 }
 test('interactive entry works under sh and bash syntax', async () => {
@@ -121,7 +131,7 @@ finally:
     await rm(root, { recursive: true, force: true });
   }
 });
-test('install, menu commands, idle update, failed rebind and multiple instances work without source checkout', async (t) => {
+test('install, menu commands, browser readiness, idle update, failed rebind and multiple instances work without source checkout', async (t) => {
   const root = await mkdtemp('/tmp/relay-runtime-');
   let launcher: ReturnType<typeof spawn> | undefined;
   t.after(async () => {
@@ -136,13 +146,15 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
   });
   const release = await fixture(root),
     base = join(root, 'instances with spaces');
+  const browserPath = join(root, 'chrome');
   let control: any = { revision: 0, desiredState: 'running' },
     blockers: any[] = [];
   let heartbeats = 0,
     metricsRequested = false,
     metricReports = 0,
     prepares = 0,
-    reportedVersion = '';
+    reportedVersion = '',
+    reportedPaymentRuntime = '';
   const upstream = createServer(async (request, response) => {
     let raw = '';
     for await (const chunk of request) raw += chunk;
@@ -157,6 +169,7 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
       assert.equal(body.metrics, undefined, 'normal heartbeats carry no resource samples');
       heartbeats++;
       reportedVersion = body.version;
+      reportedPaymentRuntime = body.paymentRuntime;
       response.end(JSON.stringify({ control, blockers, protocolVersion: 1, metricsRequested }));
     } else if (request.url === '/api/worker/metrics') {
       metricReports++;
@@ -191,7 +204,20 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
   await saveJson(route, { release: { tag_name: 'v0.1.0', assets: [] } });
   await writeFile(
     preload,
-    `const fs=require('node:fs');const original=global.fetch;global.fetch=async(url,options)=>{const value=String(url);if(value.startsWith('https://api.github.com/')){fs.writeFileSync(${JSON.stringify(fetchMarker)},'checked');return Response.json(JSON.parse(fs.readFileSync(${JSON.stringify(route)},'utf8')).release);}if(value.startsWith('https://github.com/ZenEcho/relay-node/releases/download/'))return new Response(fs.readFileSync(JSON.parse(fs.readFileSync(${JSON.stringify(route)},'utf8')).archive));return original(url,options);};`,
+    `const fs = require('node:fs');
+const original = global.fetch;
+global.fetch = async (url, options) => {
+  const value = String(url);
+  const route = () => JSON.parse(fs.readFileSync(${JSON.stringify(route)}, 'utf8'));
+  if (value.startsWith('https://api.github.com/')) {
+    fs.writeFileSync(${JSON.stringify(fetchMarker)}, 'checked');
+    return Response.json(route().release);
+  }
+  if (value.startsWith('https://github.com/ZenEcho/relay-node/releases/download/'))
+    return new Response(fs.readFileSync(route().archive));
+  if (value.startsWith(${JSON.stringify(address + '/')})) return original(url, options);
+  throw new Error('Unexpected request in node runtime test: ' + value);
+};`,
   );
   const env = {
     ...process.env,
@@ -206,11 +232,14 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
   await exec(process.execPath, [cli, 'install', '--instance', 'two'], {
     env: { ...env, NODE_TOKEN: 'relaynode.tenant.second.original' },
   });
-  assert.equal((await stat(join(base, 'one/config.json'))).mode & 0o777, 0o600);
-  assert.deepEqual(JSON.parse(await readFile(join(base, 'one/config.json'), 'utf8')).sentinel, {
+  const configPath = join(base, 'one/config.json');
+  assert.equal((await stat(configPath)).mode & 0o777, 0o600);
+  const config = JSON.parse(await readFile(configPath, 'utf8'));
+  assert.deepEqual(config.sentinel, {
     mode: 'reference',
     bridgePath: join(base, 'one/current/runtime/reference-sentinel/sentinel_bridge.js'),
   });
+  await saveJson(configPath, { ...config, officialSdk: { executablePath: browserPath } });
   launcher = spawn('sh', [join(base, 'one/launcher.sh'), join(base, 'one')], {
     env,
     stdio: 'ignore',
@@ -255,10 +284,18 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
     false,
   );
   blockers = [];
-  await until(async () => control.update?.phase === 'current');
+  await until(async () => control.update?.phase === 'failed');
+  assert.match(control.update.error, /officialSdk\.executablePath/);
   assert.equal(prepares, 1);
+  assert.equal(reportedPaymentRuntime, 'on_demand', 'reference authorization stays ready without a browser');
   assert.equal(control.desiredState, 'paused');
-  const configBefore = await readFile(join(base, 'one/config.json'), 'utf8');
+
+  await writeFile(browserPath, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  await run('check_update');
+  await until(async () => control.update?.phase === 'current');
+  assert.equal(prepares, 2);
+  assert.equal(control.desiredState, 'paused');
+  const configBefore = await readFile(configPath, 'utf8');
   await mkdir(join(base, 'one/audit'), { recursive: true });
   await writeFile(join(base, 'one/audit/preserved'), 'encrypted-queue-sentinel');
   async function candidate(version: string, broken = false) {
@@ -301,6 +338,22 @@ test('install, menu commands, idle update, failed rebind and multiple instances 
   assert.equal(control.desiredState, 'paused');
   assert.equal(await readFile(join(base, 'one/config.json'), 'utf8'), configBefore);
   assert.equal(await readFile(join(base, 'one/audit/preserved'), 'utf8'), 'encrypted-queue-sentinel');
+
+  const current = join(base, 'one/current');
+  const originalRelease = await readlink(current);
+  const referenceAsset = join(current, 'runtime/reference-sentinel/sentinel_sdk.js');
+  const installedUpdateId = control.update.id;
+  await rm(referenceAsset);
+  await run('check_update');
+  await until(
+    async () => control.update?.id !== installedUpdateId && control.update?.phase === 'completed',
+    25000,
+  );
+  assert.equal(reportedVersion, '0.2.0');
+  assert.notEqual(await readlink(current), originalRelease);
+  assert.equal(await readFile(referenceAsset, 'utf8'), '\n');
+  assert.equal(control.desiredState, 'paused');
+
   await candidate('0.3.0', true);
   await run('check_update');
   await until(async () => control.update?.phase === 'rolled_back' && reportedVersion === '0.2.0', 25000);

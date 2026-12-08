@@ -11,7 +11,9 @@ import {
 } from '../../../../packages/contracts/src/node-control.js';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chmod, mkdir, rm, realpath, writeFile, symlink, rename, lstat } from 'node:fs/promises';
+import {
+  access, constants, chmod, mkdir, rm, realpath, writeFile, symlink, rename, lstat, stat,
+} from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -20,9 +22,11 @@ import { ExecutionCancellations } from './cancellation.js';
 import {
   executeWithOnDemandSdk,
   checkPaymentRuntime,
+  findSdkBrowser,
   type OnDemandSdkOptions,
   type SentinelRuntimeOptions,
 } from '../browser/runtime.js';
+import { provisionSdkEnvironment } from './sdk-provisioning.js';
 import { NativeTransport } from '../transport/native.js';
 import { DemoTransport } from '../testing/demo-transport.js';
 import {
@@ -44,6 +48,26 @@ export type InstanceConfig = {
 };
 type State = { commands: { id: string; action: NodeAction }[] };
 const exec = promisify(execFile);
+const referenceDirectory = 'runtime/reference-sentinel';
+const referenceAssets = [
+  'sentinel_bridge.js',
+  'sentinel_bootstrap.js',
+  'sentinel_sdk.js',
+  'sentinel_curl_fetch.py',
+  'node_modules/undici/index.js',
+];
+async function checkBundledReference(root: string) {
+  await Promise.all(
+    referenceAssets.map(async (asset) => {
+      const path = join(root, referenceDirectory, asset);
+      await access(path, constants.R_OK);
+      if (!(await stat(path)).isFile()) throw new Error('参考 SDK 文件无效');
+    }),
+  ).catch(() => {
+    throw new Error('发布包的参考 SDK 文件缺失或不可读取');
+  });
+}
+
 async function checkNativeTransport(releaseRoot: string) {
   const transport = new NativeTransport(join(releaseRoot, 'bin/relay-transport'));
   try {
@@ -168,6 +192,34 @@ export async function runManager(root: string) {
     } else stopMetrics();
     return value;
   };
+  function usesBundledReference() {
+    const { sentinel } = config;
+    return !sentinel || (
+      sentinel.mode === 'reference' && [join(root, 'current'), releaseRoot].some(
+        (directory) => sentinel.bridgePath === join(directory, referenceDirectory, 'sentinel_bridge.js'),
+      )
+    );
+  }
+  async function repairSdkEnvironment() {
+    if (usesBundledReference()) await checkBundledReference(releaseRoot);
+    const configuredBrowser = config.officialSdk?.executablePath;
+    const browserInstalled = await findSdkBrowser(configuredBrowser).then(
+      () => true,
+      () => false,
+    );
+    if (!browserInstalled) {
+      if (configuredBrowser)
+        throw new Error('officialSdk.executablePath 指定的浏览器不可执行，请检查实例配置');
+      if (process.platform !== 'linux')
+        throw new Error('官方 SDK 环境需要 Chrome/Chromium，请安装或配置 officialSdk.executablePath');
+      await log('节点 · 正在安装 SDK 浏览器');
+      await provisionSdkEnvironment(config.instance);
+      await findSdkBrowser();
+    }
+    await checkPaymentRuntime(config.officialSdk, config.sentinel);
+    sdkReady = true;
+    await log(browserInstalled ? '节点 · SDK 环境就绪' : '节点 · SDK 浏览器已补齐');
+  }
   async function update(id: string) {
     const report = (phase: string, extra: object = {}) =>
       controller.request(`updates/${id}/report`, { phase, ...extra });
@@ -179,12 +231,19 @@ export async function runManager(root: string) {
         throw error;
       }
       const release = await latestRelease();
+      const version = release.tag_name.slice(1);
       if (!newerVersion(release.tag_name, manifest.version)) {
-        await report('current');
-        return;
+        const needsReference = usesBundledReference() &&
+          !(await checkBundledReference(releaseRoot).then(() => true, () => false));
+        if (!needsReference) {
+          await repairSdkEnvironment();
+          await report('current');
+          return;
+        }
+        if (version !== manifest.version)
+          throw new Error('参考 SDK 文件缺失，无法从较旧的发布包修复当前版本');
       }
-      const version = release.tag_name.slice(1),
-        directory = join(root, 'releases', version + '-' + randomUUID());
+      const directory = join(root, 'releases', version + '-' + randomUUID());
       await report('downloading', {
         version,
         previousVersion: manifest.version,
@@ -202,6 +261,7 @@ export async function runManager(root: string) {
         [join(directory, 'dist/apps/worker/src/entry.js'), '--self-test', directory],
         { timeout: 60000 },
       );
+      if (usesBundledReference()) await checkBundledReference(directory);
       await controller.persistLogs();
       await report('installing');
       await saveJson(join(root, 'upgrade.json'), {
@@ -230,6 +290,16 @@ export async function runManager(root: string) {
       await log('节点 · 更新失败', { error });
       console.error('节点更新失败，保留当前版本：' + (error as Error).message);
     }
+  }
+  async function finishUpdatedEnvironment(id: string) {
+    let error: string | undefined;
+    try {
+      await repairSdkEnvironment();
+    } catch (failure) {
+      error = `节点版本 v${manifest.version} 已启动，SDK 环境检查失败：${(failure as Error).message}`;
+      await log('节点 · SDK 环境检查失败', { error: failure });
+    }
+    await saveJson(join(root, 'update-result.json'), { id, phase: error ? 'failed' : 'completed', error });
   }
   const socket = await managementSocket(root);
   // A second manager cannot unlink the active instance's socket.
@@ -365,6 +435,10 @@ export async function runManager(root: string) {
           status = await heartbeat();
         }
         const upgrade = await jsonFile<any>(join(root, 'upgrade.json'), null);
+        if (ready)
+          await writeFile(join(root, 'healthy'), manifest.version, {
+            mode: 0o600,
+          });
         // Only a process that booted from a release reports recovery. While this
         // process is still running the update it reported 'restarting' itself, so
         // its own (old) manifest must never be compared with the target: that
@@ -390,22 +464,29 @@ export async function runManager(root: string) {
             status.control?.update?.id === recovery.requestId &&
             status.control.update.phase === 'restarting'
           ) {
-            const phase = rollback || manifest.version !== recovery.version ? 'rolled_back' : 'completed';
-            await controller.request(`updates/${recovery.requestId}/report`, {
-              phase,
-              ...(phase === 'rolled_back' ? { error: '新版启动检查失败，已恢复上一版本' } : {}),
-            });
+            if (rollback || manifest.version !== recovery.version) {
+              await controller.request(`updates/${recovery.requestId}/report`, {
+                phase: 'rolled_back',
+                error: '新版启动检查失败，已恢复上一版本',
+              });
+              await rm(join(root, 'upgrade.json'), { force: true });
+              await rm(join(root, 'rollback.json'), { force: true });
+            } else {
+              // Finish browser setup without blocking heartbeats or the launcher's native health check.
+              upgrading = finishUpdatedEnvironment(recovery.requestId)
+                .catch((error) => log('节点 · 更新结果写入失败', { error }))
+                .finally(() => {
+                  upgrading = undefined;
+                });
+            }
+          } else {
+            await rm(join(root, 'upgrade.json'), { force: true });
+            await rm(join(root, 'rollback.json'), { force: true });
           }
-          await rm(join(root, 'upgrade.json'), { force: true });
-          await rm(join(root, 'rollback.json'), { force: true });
         }
         if (upgrade && !upgrading && !updateActive(status.control?.update)) {
           await rm(join(root, 'upgrade.json'), { force: true });
         }
-        if (ready)
-          await writeFile(join(root, 'healthy'), manifest.version, {
-            mode: 0o600,
-          });
         while (state.commands.length) {
           const command = state.commands[0];
           try {

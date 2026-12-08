@@ -3,17 +3,23 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolve, join } from "node:path";
-import { rm } from "node:fs/promises";
-if (!process.env.GITHUB_ACTIONS)
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+if (process.env.GITHUB_ACTIONS !== "true")
   throw Error(
     "Service verification only runs on disposable GitHub Actions runners",
   );
 const exec = promisify(execFile),
   instance = "ci-" + process.pid;
 const stage = resolve("release/stage");
+const sdkUnit = `relay-node-sdk-${instance}`;
+const sdkDirectory = "/usr/local/lib/relay-node";
+const sdkHelper = join(sdkDirectory, "sdk-environment.sh");
 let control = { revision: 0, desiredState: "running" },
   last,
   installed = false;
+let sdkFixtureDirectory;
+let sdkDirectoryCreated = false;
 const server = createServer(async (req, res) => {
   let raw = "";
   for await (const chunk of req) raw += chunk;
@@ -67,6 +73,18 @@ async function until(check) {
   throw Error("Managed service readiness timed out");
 }
 try {
+  if (process.platform === "linux") {
+    sdkFixtureDirectory = await mkdtemp(join(tmpdir(), "relay-sdk-verify-"));
+    const fixture = join(sdkFixtureDirectory, "sdk-environment.sh");
+    await writeFile(
+      fixture,
+      '#!/bin/sh\n[ "$#" -eq 1 ] && [ "$1" = install ] && [ "$(id -u)" -eq 0 ]\n',
+    );
+    // Reject an existing directory so this test cannot overwrite an installed helper.
+    await exec("sudo", ["mkdir", "-m", "0755", sdkDirectory]);
+    sdkDirectoryCreated = true;
+    await exec("sudo", ["install", "-o", "root", "-g", "root", "-m", "0755", fixture, sdkHelper]);
+  }
   installed = true;
   const result = await invoke(["install", "--instance", instance]);
   console.log(result.stdout);
@@ -77,6 +95,26 @@ try {
   await until(() => control.desiredState === "paused");
   await invoke(["--instance", instance, "resume"]);
   await until(() => control.desiredState === "running");
+  if (process.platform === "linux") {
+    const current = `/var/lib/relay-node/${instance}/current`;
+    await exec(
+      "sudo",
+      [
+        "-u",
+        `relay-${instance}`,
+        "--",
+        join(current, "runtime/bin/node"),
+        "--input-type=module",
+        "--eval",
+        `const { provisionSdkEnvironment } = await import(process.argv[1]);
+await provisionSdkEnvironment(process.argv[2]);`,
+        join(current, "dist/apps/worker/src/runtime/sdk-provisioning.js"),
+        instance,
+      ],
+      { timeout: 15000 },
+    );
+    console.log("Verified SDK provisioning over the systemd socket as the node service user");
+  }
   console.log(
     `Verified real ${process.platform === "linux" ? "systemd" : "launchd"} service, authentication, pause and resume`,
   );
@@ -89,10 +127,13 @@ try {
         "--now",
         `relay-node-${instance}.service`,
       ]).catch(() => {});
+      await exec("sudo", ["systemctl", "disable", "--now", `${sdkUnit}.socket`]).catch(() => {});
       await exec("sudo", [
         "rm",
         "-f",
         `/etc/systemd/system/relay-node-${instance}.service`,
+        `/etc/systemd/system/${sdkUnit}.socket`,
+        `/etc/systemd/system/${sdkUnit}@.service`,
       ]).catch(() => {});
       await exec("sudo", ["systemctl", "daemon-reload"]).catch(() => {});
       await exec("sudo", [
@@ -124,6 +165,11 @@ try {
       );
     }
   }
+  if (sdkDirectoryCreated) {
+    await exec("sudo", ["rm", "-f", sdkHelper]).catch(() => {});
+    await exec("sudo", ["rmdir", sdkDirectory]).catch(() => {});
+  }
+  if (sdkFixtureDirectory) await rm(sdkFixtureDirectory, { recursive: true, force: true });
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
 }
