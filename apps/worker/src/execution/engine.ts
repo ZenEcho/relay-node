@@ -89,6 +89,8 @@ const sentinelWrites: Record<string, SentinelFlow> = {
   '/backend-api/payments/checkout/taxes': 'chatgpt_checkout',
   '/backend-api/payments/checkout/confirm': 'checkout_session_approval',
   '/backend-api/payments/checkout/approve': 'checkout_session_approval',
+  // 升级绑卡走账单页的"添加付款方式"写入，抓包里它带 chatgpt_add_card 的令牌。
+  '/backend-api/payments/payment_method/confirm': 'chatgpt_add_card',
 };
 // The merchant checkout API is a web-client contract, and the live captures in
 // docs/captures/ draw the line inside it: the create POST is a plain JSON call

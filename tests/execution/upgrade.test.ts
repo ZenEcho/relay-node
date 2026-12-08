@@ -185,11 +185,17 @@ type Scenario = {
   mode?: 'execute' | 'reconcile' | 'cleanup';
   paymentSubmitted?: boolean;
   dispatches?: Assignment['run']['dispatches'];
+  /** 后台是否已经有 /payments/payment_method/confirm 这条绑卡契约。 */
+  confirmTokenPath?: boolean;
+  confirmTokenStatus?: 'succeeded' | 'failed';
+  renewThrows?: boolean;
 };
 
 class UpgradeTransport extends DemoTransport {
   requests: HttpInput[] = [];
   updateBodies: any[] = [];
+  confirmBodies: any[] = [];
+  renewBodies: any[] = [];
   applied: boolean;
   subscription: Record<string, any>;
   constructor(private scenario: Scenario) {
@@ -260,6 +266,25 @@ class UpgradeTransport extends DemoTransport {
     }
     if (path === '/backend-api/payments/stripe_client_bootstrap')
       return json({ publishable_key: 'pk_test_upgrade' });
+    if (path === '/backend-api/payments/payment_method/confirm') {
+      // 老后台没有这条契约：返回 404，节点应退回 SetupIntent 绑卡。
+      if (!this.scenario.confirmTokenPath)
+        return json({ detail: { message: 'Not Found' } }, 404);
+      this.confirmBodies.push(JSON.parse(input.body || '{}'));
+      if (this.scenario.confirmTokenStatus === 'failed')
+        return json({ status: 'failed', payment_method_failure_reason: 'card_declined' });
+      return json({
+        status: 'succeeded',
+        client_secret: null,
+        payment_method_id: 'pm_confirmed',
+        finalization_status: 'added',
+      });
+    }
+    if (path === '/backend-api/subscriptions/renew') {
+      this.renewBodies.push(JSON.parse(input.body || '{}'));
+      if (this.scenario.renewThrows) return json({ detail: { message: 'renew unavailable' } }, 500);
+      return json({});
+    }
     if (path === '/backend-api/payments/payment_method' && input.method === 'POST')
       return json({ client_secret: this.scenario.setupSecret ?? 'seti_setup1_secret_fixture' });
     if (path.startsWith('/backend-api/payments/payment_method/') && path.endsWith('/finalize')) {
@@ -312,7 +337,7 @@ function past() {
   return new Date(Date.now() - 86400000).toISOString();
 }
 
-async function execute(scenario: Scenario = {}) {
+async function execute(scenario: Scenario = {}, options: { sentinel?: boolean } = {}) {
   const environment = createEnvironment('PH', '');
   const cancellation = new AbortController();
   const assignment = {
@@ -394,9 +419,30 @@ async function execute(scenario: Scenario = {}) {
     },
   };
   const transport = new UpgradeTransport(scenario);
-  const engine = new ProtocolEngine(assignment, control, transport);
+  const engine = new ProtocolEngine(
+    assignment,
+    control,
+    transport,
+    options.sentinel
+      ? async (request: any) => ({
+          ...request,
+          token: 'stub-sentinel-token',
+          issuedAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 60000).toISOString(),
+        })
+      : undefined,
+  );
   await engine.execute();
-  return { assignment, commands, checkpoints, finishes, requests: transport.requests, updateBodies: transport.updateBodies };
+  return {
+    assignment,
+    commands,
+    checkpoints,
+    finishes,
+    requests: transport.requests,
+    updateBodies: transport.updateBodies,
+    confirmBodies: transport.confirmBodies,
+    renewBodies: transport.renewBodies,
+  };
 }
 
 function throwIfAborted(cancellation: AbortController) {
@@ -430,6 +476,63 @@ test('an ordinary Pro order upgrades the original Plus subscription only after c
   const quoteAt = result.commands.findIndex((entry) => entry.body.stage === 'upgrade_quote_ready');
   const cardAt = result.commands.findIndex((entry) => entry.action === 'card');
   assert.ok(selectAt < quoteAt && quoteAt < cardAt);
+});
+
+test('upgrade binds the new card through payment_method/confirm and renews before the plan update', async () => {
+  const result = await execute({ confirmTokenPath: true }, { sentinel: true });
+  assert.equal(result.confirmBodies.length, 1);
+  assert.deepEqual(
+    Object.keys(result.confirmBodies[0]).sort(),
+    ['account_id', 'caller_surface', 'confirmation_token_id'],
+  );
+  assert.equal(result.confirmBodies[0].account_id, 'demo-account');
+  assert.equal(result.confirmBodies[0].caller_surface, 'plan_management');
+  assert.match(result.confirmBodies[0].confirmation_token_id, /^ctoken_/);
+  assert.equal(result.updateBodies.length, 1);
+  assert.equal(result.updateBodies[0].payment_method_id, 'pm_confirmed');
+  // 绑卡走账单页契约时不再建 SetupIntent，也不设默认卡。
+  assert.equal(indexOfPath(result.requests, '/backend-api/payments/payment_method'), -1);
+  assert.equal(indexOfPath(result.requests, '/backend-api/payments/payment_method/default'), -1);
+  // 手动换绑抓包的顺序：先恢复续费，再提交套餐变更。
+  const renewAt = indexOfPath(result.requests, '/backend-api/subscriptions/renew');
+  const updateAt = indexOfPath(result.requests, '/backend-api/subscriptions/update');
+  assert.ok(renewAt >= 0, '升级前应恢复自动续费');
+  assert.ok(renewAt < updateAt, '恢复续费必须早于套餐变更');
+  assert.deepEqual(result.renewBodies[0], { account_id: 'demo-account' });
+  assert.equal(indexOfPath(result.requests, '/backend-api/payments/checkout'), -1);
+  assert.ok(result.finishes.some((finish) => finish.status === 'paid'));
+});
+
+test('a backend without the new card contract falls back to the setup-intent binding', async () => {
+  // 有 Sentinel 授权但后台没有 confirm 契约（404）：应退回绑卡会话。
+  const result = await execute({}, { sentinel: true });
+  assert.equal(result.confirmBodies.length, 0);
+  const setupAt = indexOfPath(result.requests, '/backend-api/payments/payment_method');
+  const confirmAt = indexOfPath(result.requests, '/backend-api/payments/payment_method/confirm');
+  assert.ok(setupAt >= 0, '缺少新契约时应退回绑卡会话');
+  assert.ok(confirmAt >= 0, '应先尝试过新契约');
+  assert.ok(
+    result.requests.some((request) =>
+      pathOf(request).endsWith('/backend-api/payments/payment_method/default'),
+    ),
+  );
+  assert.equal(result.updateBodies.length, 1);
+  assert.equal(result.updateBodies[0].payment_method_id, 'pm_1');
+  assert.ok(result.finishes.some((finish) => finish.status === 'paid'));
+});
+
+test('a refused card on the new contract fails the order instead of falling back', async () => {
+  const result = await execute({ confirmTokenPath: true, confirmTokenStatus: 'failed' }, { sentinel: true });
+  assert.equal(result.updateBodies.length, 0);
+  assert.equal(result.finishes[0].status, 'failed');
+  assert.match(result.finishes[0].error, /新增付款方式未成功/);
+});
+
+test('a failed renewal toggle does not block the plan update', async () => {
+  const result = await execute({ renewThrows: true });
+  assert.equal(result.renewBodies.length, 1);
+  assert.equal(result.updateBodies.length, 1);
+  assert.ok(result.finishes.some((finish) => finish.status === 'paid'));
 });
 
 test('controller refusal leaves the operation unchanged and stops before quoting or acquiring a card', async () => {

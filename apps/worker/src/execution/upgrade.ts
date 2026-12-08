@@ -25,7 +25,12 @@ export const UPGRADE_DISPATCH_ACTION = 'stripe_subscription_update';
 const SETUP_SECRET = /^seti_[A-Za-z0-9]+_secret_[A-Za-z0-9]+$/;
 const INTENT_SECRET = /^(pi_[A-Za-z0-9]+)_secret_[A-Za-z0-9]+$/;
 const PAYMENT_METHOD = /^pm_[A-Za-z0-9]+$/;
+const CONFIRMATION_TOKEN = /^ctoken_[A-Za-z0-9]+$/;
 const PUBLISHABLE_KEY = /^pk_(?:live|test)_[A-Za-z0-9_]+$/;
+// 账单页"添加付款方式"的抓包（up20x.har）在绑卡时用 plan_management 作为
+// caller_surface，并把用户送回定价页；两处细节都要照它的形状发。
+const CARD_ADD_SURFACE = 'plan_management';
+const CARD_ADD_RETURN_URL = CHAT + '/?cta_tab=personal&highlight_plan=pro&pro_variant=2x#pricing';
 // 只有这些码属于"这张卡被拒付"，可以直接把本单判失败；其它错误只说明结果未知。
 const DECLINE_CODES = new Set([
   'card_declined',
@@ -329,6 +334,81 @@ function isParameterRejection(error: unknown) {
   return /parameter|confirmation_token|unknown|unrecognized|stripe sdk/.test(text);
 }
 
+/**
+ * 只有"这条链路不存在 / 不认这个请求形状"才值得退回旧绑卡契约：
+ * 404/405、400/422 的 unknown-parameter 类报错、Sentinel 流不可用。
+ * 卡被拒、需要 3DS、网络错误都是业务结果，必须按失败上抛，不能换条路重来。
+ */
+function cardAddContractUnavailable(error: unknown) {
+  // 签发适配器还不支持 add_card 流时退回旧契约：旧契约不需要 Sentinel。
+  if (['SENTINEL_AUTH_INVALID', 'SENTINEL_AUTH_REQUIRED'].includes((error as { code?: string })?.code || ''))
+    return true;
+  if (!(error instanceof UpstreamError)) return false;
+  if (error.status === 404 || error.status === 405) return true;
+  if (![400, 422].includes(error.status)) return false;
+  const text = String(
+    error.data?.error?.message || error.data?.message || error.message || '',
+  ).toLowerCase();
+  return /unknown|unrecognized|unsupported|not supported|not found|no such|parameter/.test(text);
+}
+
+/**
+ * 浏览器绑卡契约（up20x.har 的换绑抓包）：
+ * Stripe 用卡资料开确认令牌 → ChatGPT 的 /payments/payment_method/confirm
+ * 用 {account_id, confirmation_token_id, caller_surface} 直接把卡落成付款方式。
+ * 比"建 SetupIntent + finalize + 设默认卡"少两次写请求，也不依赖订阅侧
+ * setup 会话是否能落在同一账号上。
+ */
+async function confirmPaymentMethodWithToken(
+  services: ExecutionServices,
+  options: { accountId: string; card: ReturnType<typeof parseCard>; currency: string; runId: string },
+) {
+  const token = await services.stripe(
+    '创建升级绑卡确认令牌',
+    '/v1/confirmation_tokens',
+    {
+      ...cardConfirmationFields(services, options.card, options.currency),
+      // 订阅续费要 off-session 复用这张卡；抓包里的令牌也是这个用途。
+      setup_future_usage: 'off_session',
+      return_url: CARD_ADD_RETURN_URL,
+    },
+    {
+      idempotencyKey: idempotencyKey(
+        options.runId,
+        'upgrade-card-add',
+        options.accountId,
+        options.card.lastFour,
+        options.card.month + '/' + options.card.year,
+      ),
+    },
+  );
+  const confirmationToken = typeof token?.id === 'string' ? token.id : '';
+  if (!CONFIRMATION_TOKEN.test(confirmationToken)) return null;
+  await services.requireSentinel('chatgpt_add_card');
+  // Sentinel 授权会把阶段临时改成 sentinel_authorization；绑卡完成后回到卡准备阶段。
+  services.setStage('card_preparation');
+  const confirmed = await services.chat(
+    '确认升级绑卡',
+    '/backend-api/payments/payment_method/confirm',
+    {
+      account_id: options.accountId,
+      confirmation_token_id: confirmationToken,
+      caller_surface: CARD_ADD_SURFACE,
+    },
+  );
+  if (!confirmed || typeof confirmed !== 'object') return null;
+  const status = String(confirmed.status ?? '').toLowerCase();
+  const paymentMethodId = String(confirmed.payment_method_id ?? '');
+  if (status === 'succeeded' && PAYMENT_METHOD.test(paymentMethodId)) return paymentMethodId;
+  // 没有状态字段说明是另一种形状的应答：交给旧契约再试一次。
+  if (!status) return null;
+  throw terminalUpgrade(
+    '新增付款方式未成功：' +
+      status +
+      (confirmed.finalization_status ? '（' + String(confirmed.finalization_status) + '）' : ''),
+  );
+}
+
 async function confirmSetup(
   services: ExecutionServices,
   setup: { setupIntentId: string; clientSecret: string; card: ReturnType<typeof parseCard>; currency: string; runId: string },
@@ -464,6 +544,24 @@ async function bindUpgradeCard(
       services.context.stripeAccount = stripeAccount;
     // 设备标识要先于第一笔 Stripe 写请求登记，确认令牌才与本次出口一致。
     await issueStripeDevice(services);
+    // 浏览器契约优先：确认令牌 + payment_method/confirm。后台没有这条链路
+    // （404、不认参数、Sentinel 流不支持）时才退回 SetupIntent 绑卡。
+    const added = await confirmPaymentMethodWithToken(services, {
+      accountId: options.accountId,
+      card,
+      currency: options.state.currency,
+      runId: services.assignment.run.id,
+    }).catch((error: unknown) => {
+      if (!cardAddContractUnavailable(error)) throw error;
+      return null;
+    });
+    if (added) return { paymentMethodId: added, setupIntentId: undefined };
+    await logSafely(services, {
+      name: '新增付款方式契约不可用 · 退回绑卡会话',
+      category: 'event',
+      status: 'pending',
+      response: { caller_surface: CARD_ADD_SURFACE },
+    });
     const session = await services.chat('创建绑卡会话', '/backend-api/payments/payment_method', {
       account_id: options.accountId,
       caller_surface: 'consumer_billing_settings',
@@ -608,6 +706,29 @@ async function confirmUpgradeIntent(
   }
 }
 
+/**
+ * 手动换绑升级的抓包（up20x.har）在提交 update 之前先 POST
+ * /backend-api/subscriptions/renew {account_id}：控制台收尾会取消自动续费，
+ * 账号处于"到期不续"时升级差价不会立即结算。这条只是开关，失败不阻断升级。
+ */
+async function ensureRenewal(services: ExecutionServices, accountId: string) {
+  try {
+    await services.chat('恢复订阅自动续费', '/backend-api/subscriptions/renew', {
+      account_id: accountId,
+    });
+    return true;
+  } catch (error) {
+    throwIfExecutionAborted(services.signal);
+    await logSafely(services, {
+      name: '恢复订阅自动续费失败 · 继续提交升级',
+      category: 'event',
+      status: 'pending',
+      error: redact((error as Error).message).slice(0, 240),
+    });
+    return false;
+  }
+}
+
 async function submitUpgrade(
   services: ExecutionServices,
   options: { accountId: string; state: UpgradeState },
@@ -618,6 +739,8 @@ async function submitUpgrade(
   services.context.upgrade = state;
   // 请求已授权：先落检查点，崩溃/回执丢失后重跑只能核对，不能重发。
   await services.checkpoint('upgrade_payment_dispatched');
+  // 先恢复自动续费，再提交套餐变更——顺序与手动换绑抓包一致。
+  await ensureRenewal(services, accountId);
   let update: any;
   try {
     update = await services.chat('提交套餐升级', '/backend-api/subscriptions/update', {
@@ -815,11 +938,12 @@ export async function runUpgrade(services: ExecutionServices) {
     await settleUpgrade(services, state);
     return;
   }
-  if (!state.paymentMethodId || !state.setupIntentId) {
+  // 绑卡结果只以付款方式为判据：走确认令牌契约时没有 SetupIntent。
+  if (!state.paymentMethodId) {
     const card = await services.command('card');
     const bound = await bindUpgradeCard(services, { accountId, card, state });
     state.paymentMethodId = bound.paymentMethodId;
-    state.setupIntentId = bound.setupIntentId;
+    if (bound.setupIntentId) state.setupIntentId = bound.setupIntentId;
     services.context.upgrade = state;
     await services.checkpoint('upgrade_payment_ready');
   }
