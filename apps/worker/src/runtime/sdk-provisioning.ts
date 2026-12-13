@@ -8,7 +8,7 @@ const exec = promisify(execFile);
 const helper = '/usr/local/lib/relay-node/sdk-environment.sh';
 const installTimeoutSeconds = 360;
 
-function sdkUnit(instance: string) {
+export function sdkUnit(instance: string) {
   if (!/^[a-z][a-z0-9-]{0,19}$/.test(instance)) throw new Error('SDK 环境服务实例名无效');
   return `relay-node-sdk-${instance}`;
 }

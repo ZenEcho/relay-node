@@ -14,8 +14,9 @@ import { jsonFile, saveJson, switchCurrent, managementSocket } from './runtime/r
 import { selfTest, type InstanceConfig } from './runtime/manager.js';
 import { HttpController } from './runtime/controller.js';
 import { normalizeConsoleOrigin } from '../../../packages/rules/src/origin.js';
-import { NODE_PROTOCOL_VERSION } from '../../../packages/contracts/src/node-control.js';
+import { NODE_PROTOCOL_VERSION, type NodeControl } from '../../../packages/contracts/src/node-control.js';
 import { findSdkBrowser } from './browser/configuration.js';
+import { installedInstance, removeLocalInstance } from './runtime/instance-removal.js';
 import { provisionSdkEnvironment, registerSdkProvisioning, uninstallSdkEnvironment } from './runtime/sdk-provisioning.js';
 import { displayStatus } from './runtime/status-display.js';
 const exec = promisify(execFile);
@@ -239,6 +240,39 @@ async function manageSdkEnvironment(root: string, name: string, action: 'install
   const { stdout } = await uninstallSdkEnvironment(name);
   if (stdout.trim()) console.log(stdout.trim());
 }
+
+function assertInstanceIdle(status: {
+  connected: boolean;
+  blockers?: unknown[];
+  inFlightCount?: number;
+  runtimeState?: string;
+  control?: NodeControl;
+}) {
+  if (status.blockers?.length || status.inFlightCount)
+    throw new Error('节点仍有未结束订单，请先暂停接单并等待订单结束');
+  if (status.runtimeState === 'updating' || updateActive(status.control?.update))
+    throw new Error('节点正在更新，请等待完成或取消等待更新');
+  if (status.connected && status.control?.desiredState !== 'paused')
+    throw new Error('请先暂停接单，再删除当前实例');
+}
+
+async function uninstall(root: string, name: string) {
+  await installedInstance(root, name);
+  const before = await manage(root, name, { action: 'status' });
+  assertInstanceIdle(before);
+  if (!before.connected) console.log('节点离线，请在控制台确认订单已结束。');
+  if ((await ask(`输入实例名 ${name} 确认删除本地配置和日志：`)) !== name) {
+    console.log('已取消删除。');
+    return false;
+  }
+  const current = await manage(root, name, { action: 'status' });
+  if (before.connected && !current.connected) throw new Error('节点已离线，请重新确认后再删除');
+  assertInstanceIdle(current);
+  await removeLocalInstance(root, name);
+  console.log(`已删除本地实例 ${name}。`);
+  return true;
+}
+
 async function menu() {
   await mkdir(base, { recursive: true });
   const instances = (await readdir(base, { withFileTypes: true }))
@@ -255,13 +289,15 @@ async function menu() {
   const sdkMenu = process.platform === 'linux' ? '\n9. 安装 SDK 环境\n10. 卸载 SDK 环境' : '';
   for (;;) {
     console.log(
-      `\n当前实例：${name}\n1. 查看状态与版本\n2. 开始接单\n3. 暂停接单\n4. 对接/更换控制台\n5. 检查并自动更新\n6. 取消等待更新\n7. 查看最近日志\n8. 切换/新增实例${sdkMenu}\n0. 退出`,
+      `\n当前实例：${name}\n1. 查看状态与版本\n2. 开始接单\n3. 暂停接单\n4. 对接/更换控制台\n5. 检查并自动更新\n6. 取消等待更新\n7. 查看最近日志\n8. 切换/新增实例${sdkMenu}\n11. 删除当前实例\n0. 退出`,
     );
     const action = await ask('请选择：');
     if (action === '0') return;
     if (action === '8') return menu();
     try {
-      if (sdkMenu && (action === '9' || action === '10')) {
+      if (action === '11') {
+        if (await uninstall(root, name)) return;
+      } else if (sdkMenu && (action === '9' || action === '10')) {
         await manageSdkEnvironment(root, name, action === '9' ? 'install_sdk' : 'uninstall_sdk');
       } else if (action === '7') {
         if (process.platform === 'linux')
@@ -344,6 +380,7 @@ try {
       action = process.argv[4] || 'status';
     const root = join(base, name);
     if (action === 'install_sdk' || action === 'uninstall_sdk') await manageSdkEnvironment(root, name, action);
+    else if (action === 'uninstall') await uninstall(root, name);
     else console.log(JSON.stringify(await manage(root, name, { action }), null, 2));
   } else await menu();
 } catch (error) {
