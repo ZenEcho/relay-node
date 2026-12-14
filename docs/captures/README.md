@@ -35,12 +35,13 @@
 
 | 文件 | 场景 | 地位 |
 | --- | --- | --- |
-| `create-reference-20261205.json` | 生产在用的建单请求原文（copy as fetch）+ 它的 200 回包 + 紧随其后的会话回读 | **唯一回放目标** |
+| `create-reference-20261205.json` | 生产建单请求原文（copy as fetch）、200 回包及会话回读 | custom 订阅建单 |
 | `chatgpt-20261204-pricing-modal-plus.har` | 同一形状的另一份 HAR（23:48，200） | 佐证 |
-| `chatgpt-20261204-hosted-vs-custom.har` | hosted→`cs_live_`、custom→`oaics_`，响应标签会撒谎 | 佐证（模式判定） |
-| `chatgpt-20261205-web-create-*.har` | 另一种前端变体：4 键体、带 cache 头、写请求不带标记 | **不采用**（见下） |
+| `chatgpt-20261204-hosted-vs-custom.har` | hosted 返回 `cs_live_`，custom 返回 `oaics_` | hosted 订阅建单与模式判定 |
+| `chatgpt-20261205-web-create-hosted.har` | 设置页建单及后续会话回读 | hosted 订阅建单与回读 |
+| `chatgpt-20261205-web-create-custom.har` | 普通网页的 custom 建单变体 | 仅作对照 |
 
-## 一、回放目标：参考请求那一套
+## 一、custom 订阅建单
 
 `create-reference-20261205.json` 就是节点要复刻的形状：
 
@@ -53,15 +54,14 @@
   **不含** `checkout_ui_mode`（自定义模式由官方回）、**不含** `processor_entity`（从响应读）。
 - **referer / cancel_url**：都带 pricing CTA 的 query
   （`cta_tab=personal&highlight_plan=plus&(codex_upgrade_location=…&)promo_campaign=plus-1-month-free`）。
-- **hosted**：在 8 键体上多一个 `checkout_ui_mode: "hosted"`（唯一证明「请求里的模式会被采纳」的证据：
-  hosted → `cs_live_`），`cancel_url` 换成 `/#pricing`。
 
-## 二、不采用的那套（备案，别混进来）
+## 二、hosted 订阅建单
 
-`chatgpt-20261205-web-create-custom.har` / `...-hosted.har`（00:06 / 00:08）是**另一个前端变体**：
-4 键体、`accept: application/json`、带 `cache-control`/`pragma`、写请求不带任何前端标记与设备头、
-`oai-telemetry` 是渲染采样数组。它同样能 200，但和参考请求不是同一套手印；
-节点统一按参考请求来，**不要**把这两套字段混着发。
+12 月 4 日和 5 日的两份 hosted 抓包中，创建请求都只发 `cancel_url`（`https://chatgpt.com/#pricing`）、`plan_name`、`billing_details` 和 `checkout_ui_mode: "hosted"`。12 月 14 日的两单在 custom 请求体上追加 hosted 模式，均只返回了 `oaics_`。日志无法据此判断账号永久限定为 custom。
+
+直接建单和互备均按当次请求选择协议。hosted 使用站点根路径作 referer，发送 `accept: application/json`、`cache-control: no-cache` 和 `pragma: no-cache`，不附带定价弹窗的前端、设备及账号标记。登录凭据和逐次写入授权仍由本单提供。节点沿用现有的 `[1,null]` 遥测值，不复制浏览器采样数据。
+
+后续会话回读、税费、确认与审批仍使用结账视图请求头。额度单沿用额度购买流程。
 
 ## 三、模式真相：看会话前缀，不看 `checkout_ui_mode`
 

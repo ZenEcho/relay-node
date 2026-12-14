@@ -76,6 +76,8 @@ test('only a mode-shaped official rejection is worth the other mode', () => {
   assert.equal(isCheckoutModeRejection(rejection(400, { detail: 'checkout_ui_mode is not supported' })), true);
   assert.equal(isCheckoutModeRejection(rejection(422, { error: { message: 'Unsupported checkout UI mode' } })), true);
   // 地区不可用、会话过期、5xx 与网络错误不能当模式问题重试。
+  assert.equal(isCheckoutModeRejection(rejection(422, { detail: 'Unsupported checkout currency' })), false);
+  assert.equal(isCheckoutModeRejection(rejection(400, { detail: 'Unsupported checkout region' })), false);
   assert.equal(isCheckoutModeRejection(rejection(403, { detail: 'Checkout is not available in your region.' })), false);
   assert.equal(isCheckoutModeRejection(rejection(401, { detail: 'checkout_ui_mode' })), false);
   assert.equal(isCheckoutModeRejection(rejection(500, { detail: 'checkout_ui_mode' })), false);

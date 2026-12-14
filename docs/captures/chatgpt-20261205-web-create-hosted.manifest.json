@@ -31,5 +31,5 @@
     "CES 遥测上报",
     "Stripe/AB 分析与静态资源"
   ],
-  "status": "不采用：另一前端变体（4 键体、带 cache 头、写请求无标记）。节点按 create-reference-20261205.json 回放。"
+  "status": "用于 hosted 订阅建单的请求体和静态请求头。动态遥测采样仅作记录。"
 }

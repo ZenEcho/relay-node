@@ -55,7 +55,7 @@ export function isCheckoutModeRejection(error: unknown): boolean {
   ]
     .join(' ')
     .toLowerCase();
-  return /checkout_ui_mode|ui[_ ]mode|unsupported (checkout|ui)|checkout (ui )?mode/.test(text);
+  return /\b(?:checkout[ _-]mode|(?:checkout[ _-])?ui[ _-]mode)\b/.test(text);
 }
 
 /**

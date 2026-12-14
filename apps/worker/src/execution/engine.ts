@@ -92,18 +92,8 @@ const sentinelWrites: Record<string, SentinelFlow> = {
   // 升级绑卡走账单页的"添加付款方式"写入，抓包里它带 chatgpt_add_card 的令牌。
   '/backend-api/payments/payment_method/confirm': 'chatgpt_add_card',
 };
-// The merchant checkout API is a web-client contract, and the live captures in
-// docs/captures/ draw the line inside it: the create POST is a plain JSON call
-// (accept json, cache-control/pragma, the view telemetry, no frontend markers,
-// no device or account headers), while every read around it — the session GET,
-// accounts/check, the pricing config — carries the constant markers
-//   originator: Codex Browser · x-openai-web-frontend: codex_webview
-//   x-openai-codex-window-type: browser · x-openai-checkout-source
-//   x-openai-rate-limit-join-workspace: 1 · x-openai-rejoin-pro-cta: 1
-// plus both device headers and the account id. Those markers are constants, not
-// state: the captures entered from a plain pricing CTA and still sent the
-// rate-limit and rejoin markers. The paths below are exactly the routes the
-// captures replay.
+// Subscription creates have separate hosted and custom contracts. Both use
+// the checkout view for subsequent reads and writes.
 function webCheckoutPath(pathname: string) {
   return (
     pathname === '/backend-api/payments/checkout' ||
@@ -338,8 +328,8 @@ export class ProtocolEngine {
       }
     }
   }
-  private request(name: string, input: HttpInput, grant?: SentinelGrant) {
-    return this.requestOn(this.transport, name, input, grant);
+  private request(name: string, input: HttpInput, grant?: SentinelGrant, createMode?: CheckoutMode) {
+    return this.requestOn(this.transport, name, input, grant, createMode);
   }
   /**
    * 重新登录/换环境登录后，OpenAI 会立刻吊销旧 accessToken，而登录 Cookie 里已经
@@ -389,6 +379,7 @@ export class ProtocolEngine {
     name: string,
     input: HttpInput,
     grant?: SentinelGrant,
+    createMode?: CheckoutMode,
   ) {
     throwIfExecutionAborted(this.control.signal);
     const environment = this.context.environment;
@@ -401,7 +392,7 @@ export class ProtocolEngine {
         ...(grant ? { grantId: grant.id, flow: grant.flow } : {}),
         headers: { ...environment.headers, ...input.headers },
         environmentId: environment.id,
-        checkoutMode: this.context.checkoutMode || this.assignment.run.workflow?.checkoutMode || 'custom',
+        checkoutMode: createMode || this.context.checkoutMode || this.assignment.run.workflow?.checkoutMode || 'custom',
         profile: environment.profile,
         country: environment.country,
         ...(this.context.exitProbe
@@ -651,15 +642,7 @@ export class ProtocolEngine {
       ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
     };
   }
-  // Checkout traffic replays the browser capture, and the capture draws a hard
-  // line between the write and the read (docs/captures/, four live captures):
-  //  · the create POST is a plain JSON call: accept json, cache-control/pragma,
-  //    the view telemetry, and none of the frontend markers, device headers or
-  //    account header (the sentinel proof carries the device);
-  //  · the session GET and the pre-checkout reads are "view" calls: accept */*,
-  //    the Codex frontend markers, both device headers, the account header, and
-  //    no cache headers.
-  private checkoutHeaders(path: string, extra?: Record<string, string>): Record<string, string> {
+  private checkoutHeaders(path: string, hostedCreate: boolean, extra?: Record<string, string>): Record<string, string> {
     const c = this.context;
     const pathname = path.split('?')[0];
     const write = telemetryWrites.has(pathname);
@@ -676,7 +659,7 @@ export class ProtocolEngine {
       referer:
         c.checkoutMode === 'hosted' && c.checkout
           ? CHAT + '/checkout/' + (c.checkout.processor_entity || 'openai_llc') + '/' + c.checkout.id
-          : write
+          : write && !hostedCreate
             ? PRICING_REFERER
             : CHAT + '/',
       priority: 'u=1, i',
@@ -691,13 +674,17 @@ export class ProtocolEngine {
       ...(c.metadata?.version ? { 'oai-client-version': c.metadata.version } : {}),
       ...extra,
     };
-    // Both the create and the reads carry the Codex web-view identity; the
-    // create differs only in what it does NOT send (no cache headers, no view
-    // marker) and in the telemetry stub it adds.
+    // Only the subscription hosted POST uses the settings panel's JSON request.
+    // The credit modal and subsequent checkout views keep their own headers.
+    if (hostedCreate) return {
+      accept: 'application/json',
+      'cache-control': 'no-cache',
+      pragma: 'no-cache',
+      'oai-telemetry': OAI_TELEMETRY,
+      ...shared,
+    };
     return {
       accept: '*/*',
-      // No cache-control / pragma / dnt on the create: the reference create has
-      // none of them, while the sentinel ping carries cache-control and pragma.
       originator: 'Codex Browser',
       'oai-device-id': c.environment.deviceId,
       'oai-did': c.environment.deviceId,
@@ -747,7 +734,15 @@ export class ProtocolEngine {
     const flow = body === undefined ? undefined : sentinelWrites[pathname];
     const grant = flow ? consumeSentinel(this.context, flow) : undefined;
     const web = webCheckoutPath(pathname);
-    const headers = web ? this.checkoutHeaders(path, extra) : { ...this.headers(path), ...extra };
+    // An in-run fallback can differ from the workflow preference. Use this
+    // POST's mode for both the headers and the audit entry.
+    const createMode = pathname === '/backend-api/payments/checkout' && body !== undefined
+      ? (body?.checkout_ui_mode === 'hosted' ? 'hosted' : 'custom')
+      : undefined;
+    const hostedCreate = createMode === 'hosted' && typeof body.plan_name === 'string';
+    const headers = web
+      ? this.checkoutHeaders(path, hostedCreate, extra)
+      : { ...this.headers(path), ...extra };
     // The captured web view sends no content-type on its checkout read; the
     // generic backend-api client always does, so keep this scoped.
     if (web && body === undefined) delete headers['content-type'];
@@ -759,7 +754,7 @@ export class ProtocolEngine {
         url: CHAT + path,
         headers: { ...headers, ...proof },
         body: body === undefined ? undefined : JSON.stringify(body),
-      }, grant)
+      }, grant, createMode)
     ).data;
   }
   private async subscriptionCheckoutCurrency() {
@@ -821,10 +816,7 @@ export class ProtocolEngine {
     // one outside the plan branch throws.
     const billing = () => ({ country: this.context.environment.country, currency });
     const planName = () => paymentPlan(this.assignment.run.workflow.plan).planName;
-    // The reference create (docs/captures/create-reference-20261205.json, 200):
-    // the checkout source it came from, the pricing entry point, the attempt id
-    // and the appearance all ride along. The custom create asks for no mode —
-    // the merchant answers with one; the hosted create has to ask.
+    // The pricing modal leaves the mode to the merchant (create-reference-20261205.json).
     const customCheckout = () => ({
       plan_name: planName(),
       checkout_source: 'chatgpt_web_merged',
@@ -836,9 +828,10 @@ export class ProtocolEngine {
       purchase_attempt_id: randomUUID(),
     });
     const hostedCheckout = () => ({
-      ...customCheckout(),
-      checkout_ui_mode: 'hosted' as const,
       cancel_url: CHAT + '/#pricing',
+      plan_name: planName(),
+      billing_details: billing(),
+      checkout_ui_mode: 'hosted' as const,
     });
     // The credit modal's own create call (chatgpt.com.har, 2026-12-03) is the
     // same web-client contract as the pricing modal's, with the credit payload
@@ -870,19 +863,28 @@ export class ProtocolEngine {
       quantity !== undefined ? creditCheckout(mode) : mode === 'hosted' ? hostedCheckout() : customCheckout();
     let result: any;
     let attempted: CheckoutMode = requested;
-    try {
-      result = await this.chat('创建支付链接', '/backend-api/payments/checkout', body(requested));
-    } catch (error) {
-      // 官方只允许另一种模式时，换一次再试；其它失败保持原样抛出。
-      if (quantity !== undefined || !isCheckoutModeRejection(error)) throw error;
-      attempted = requested === 'custom' ? 'hosted' : 'custom';
-      await this.log({
-        name: '支付链接模式互备 · ' + attempted,
-        category: 'event',
-        status: 'succeeded',
-        response: { attempted: requested, fallback: attempted },
-      });
-      result = await this.chat('创建支付链接', '/backend-api/payments/checkout', body(attempted));
+    for (;;) {
+      // Each create consumes one grant, including a rejected create.
+      await this.requireSentinel('chatgpt_checkout');
+      await this.sentinelPing();
+      this.setStage('checkout');
+      try {
+        result = await this.chat('创建支付链接', '/backend-api/payments/checkout', body(attempted));
+        break;
+      } catch (error) {
+        if (quantity !== undefined || !isCheckoutModeRejection(error)) throw error;
+        if (attempted !== requested)
+          throw terminal(`结账失败：上游先后拒绝了 ${requested} 和 ${attempted} 两种模式`);
+        attempted = requested === 'custom' ? 'hosted' : 'custom';
+        if (modeFallbackBlocked(attempted, this.assignment.run.workflow.checkoutModeFallbackFrom))
+          throw terminal(`结账失败：上游不支持 ${requested}，本单已在 ${attempted} 模式下拒付`);
+        await this.log({
+          name: '支付链接模式互备 · ' + attempted,
+          category: 'event',
+          status: 'succeeded',
+          response: { attempted: requested, fallback: attempted },
+        });
+      }
     }
     const candidates = [
       result.internal_checkout_session_id,
@@ -1120,11 +1122,6 @@ export class ProtocolEngine {
           this.context.preCheckoutRenewalCancelled = true;
           await this.checkpoint('subscription_ready');
         }
-        // Pricing is an unprotected read. Obtain a separate grant only after
-        // all reads, then scope it to this single checkout write.
-        await this.requireSentinel('chatgpt_checkout');
-        await this.sentinelPing();
-        this.setStage('checkout');
         // 官方建单接口决定这个账号能用哪种结账模式：我们只提交偏好，响应里的
         // checkout_ui_mode（或会话前缀）才是本单真实模式。
         const requested: CheckoutMode =
@@ -1133,12 +1130,7 @@ export class ProtocolEngine {
         if (
           modeFallbackBlocked(created.mode, this.assignment.run.workflow.checkoutModeFallbackFrom)
         )
-          // 重开还是被钉回拒付过的模式，再试只会重复同一个失败：直接终结。
-          throw terminal(
-            '官方固定使用 ' +
-              created.mode +
-              ' 结账，本单已在该模式下拒付，模式互备没有可用分支',
-          );
+          throw terminal(`结账失败：请求 ${requested}，上游返回 ${created.mode}，本单已在该模式下拒付`);
         this.context.checkoutMode = created.mode;
         if (created.official) this.context.officialCheckoutMode = created.mode;
         this.context.checkout = {

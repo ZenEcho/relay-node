@@ -478,6 +478,7 @@ async function execute(
     changedHostedQuote?: number;
     cleanup?: Assignment['run']['workflow']['cleanup'];
     checkoutMode?: 'custom' | 'hosted';
+    checkoutModeFallbackFrom?: 'custom' | 'hosted';
     cleanupChat?: ExecutionServices['cleanupChat'];
     returnedCheckoutId?: string;
     apiStatus?: number;
@@ -529,7 +530,7 @@ async function execute(
     boundBillingEmail?: string;
     proxyUrl?: string;
     beforeCommand?: (action: string, body: any, context: RuntimeContext) => void;
-    checkoutResponse?: HttpOutput;
+    checkoutResponse?: HttpOutput | ((input: HttpInput) => HttpOutput | undefined);
     transportAttemptAudit?: boolean;
     transportRetryAudit?: boolean;
     initialContext?: RuntimeContext;
@@ -553,6 +554,7 @@ async function execute(
         creditQuantity: options.creditQuantity,
         cleanup: options.cleanup ?? {},
         checkoutMode: options.checkoutMode,
+        checkoutModeFallbackFrom: options.checkoutModeFallbackFrom,
         billingCountry: options.billingCountry,
       },
       paymentSubmitted: false,
@@ -667,8 +669,12 @@ async function execute(
         return { status: 200, headers: {}, body: JSON.stringify(MINTED_DEVICE), data: MINTED_DEVICE };
       if (url.pathname.includes('/checkout/openai_llc/') && options.checkoutReadResponse)
         return options.checkoutReadResponse;
-      if (url.pathname === '/backend-api/payments/checkout' && options.checkoutResponse)
-        return options.checkoutResponse;
+      if (url.pathname === '/backend-api/payments/checkout' && options.checkoutResponse) {
+        const response = typeof options.checkoutResponse === 'function'
+          ? options.checkoutResponse(input)
+          : options.checkoutResponse;
+        if (response) return response;
+      }
       if (url.pathname.endsWith('/payments/checkout') && options.checkoutStripe) {
         const response = await super.request(input);
         Object.assign(response.data, options.checkoutStripe);
@@ -984,6 +990,8 @@ for (const checkoutMode of ['custom', 'hosted'] as const) {
     assert.equal(created.cancel_url, 'https://chatgpt.com/settings/usage?tab=overview');
     assert.equal(created.checkout_ui_mode, checkoutMode);
     assert.equal(created.checkout_source, 'chatgpt_web_merged');
+    assert.equal(create.headers?.['x-openai-checkout-source'], 'chatgpt_web_merged');
+    assert.equal(create.headers?.['chatgpt-account-id'], 'demo-account');
     assert.equal(created.checkout_appearance, 'light');
     assert.equal(created.supports_saved_payment_link, true);
     assert.equal(created.prefetch, false);
@@ -2528,6 +2536,29 @@ test('other HTTP refusals and region responses carrying an Intent preserve the s
   }
 });
 
+function assertHostedCreate(checkout: HttpInput) {
+  // docs/captures/chatgpt-20261204-hosted-vs-custom.har and chatgpt-20261205-web-create-hosted.har
+  assert.equal(checkout.method, 'POST');
+  assert.deepEqual(JSON.parse(checkout.body!), {
+    cancel_url: 'https://chatgpt.com/#pricing',
+    plan_name: 'chatgptplusplan',
+    billing_details: { country: 'PH', currency: 'PHP' },
+    checkout_ui_mode: 'hosted',
+  });
+  const headers = checkout.headers!;
+  assert.equal(headers.accept, 'application/json');
+  assert.equal(headers['content-type'], 'application/json');
+  assert.equal(headers.referer, 'https://chatgpt.com/');
+  assert.equal(headers['cache-control'], 'no-cache');
+  assert.equal(headers.pragma, 'no-cache');
+  assert.equal(headers.authorization, 'Bearer demo-refreshed-session');
+  assert.ok(headers['openai-sentinel-token']);
+  assert.equal(headers['openai-sentinel-so-token'], undefined);
+  assert.ok(!Object.keys(headers).some((name) => name.startsWith('x-openai-')));
+  for (const name of ['originator', 'oai-device-id', 'oai-did', 'oai-language', 'chatgpt-account-id'])
+    assert.equal(headers[name], undefined, name);
+}
+
 test('hosted uses Stripe payment pages and merchant approval, records its type, and never calls custom confirmation', async () => {
   const result = await execute({
     demo: false,
@@ -2536,23 +2567,11 @@ test('hosted uses Stripe payment pages and merchant approval, records its type, 
   });
   assert.equal(result.finish.status, 'completed', result.finish.error);
   const checkout = result.requests.find((r) => r.url.endsWith('/payments/checkout'))!;
-  // The hosted create is the same reference body plus the mode it has to ask
-  // for, and it keeps the web-view headers (no cache headers).
-  const hostedBody = JSON.parse(checkout.body!);
-  assert.deepEqual(Object.keys(hostedBody).sort(), [
-    'billing_details', 'cancel_url', 'checkout_appearance', 'checkout_source',
-    'checkout_ui_mode', 'entry_point', 'plan_name', 'purchase_attempt_id',
-    'supports_saved_payment_link',
-  ]);
-  assert.equal(hostedBody.checkout_ui_mode, 'hosted');
-  assert.equal(hostedBody.cancel_url, 'https://chatgpt.com/#pricing');
-  assert.equal(hostedBody.checkout_source, 'chatgpt_web_merged');
-  assert.equal(hostedBody.processor_entity, undefined);
-  assert.equal(checkout.headers?.accept, '*/*');
-  assert.equal(checkout.headers?.['originator'], 'Codex Browser');
-  assert.equal(checkout.headers?.['x-openai-checkout-source'], 'chatgpt_web_merged');
-  for (const name of ['cache-control', 'pragma', 'dnt'] as const)
-    assert.equal(checkout.headers?.[name], undefined, name);
+  assertHostedCreate(checkout);
+  const taxes = result.requests.find((r) => r.url.endsWith('/checkout/taxes'))!;
+  assert.equal(taxes.headers?.['x-openai-codex-checkout-view'], '1');
+  assert.equal(taxes.headers?.['chatgpt-account-id'], 'demo-account');
+  assert.equal(taxes.headers?.['cache-control'], undefined);
   assert.ok(!result.requests.some((r) => r.url.endsWith('/checkout/confirm')));
   assert.ok(!result.requests.some((r) => r.url.endsWith('/stripe_client_bootstrap')));
   const confirmed = result.requests.filter((r) => /\/payment_pages\/cs_live_[^/]+\/confirm$/.test(r.url));
@@ -2561,6 +2580,69 @@ test('hosted uses Stripe payment pages and merchant approval, records its type, 
   assert.equal(result.requests.filter((r) => r.url.endsWith('/checkout/approve')).length, 1);
   assert.equal(result.assignment.context.checkoutMode, 'hosted');
   assert.ok(result.commands.some((c) => c.action === 'step' && c.body.step.name === '支付链接类型 · hosted'));
+});
+
+const unsupportedMode: HttpOutput = {
+  status: 422, headers: {}, body: '', data: { detail: 'checkout_ui_mode is not supported' },
+};
+
+test('a mode rejection gets exactly one newly authorized hosted create', async () => {
+  let grants = 0;
+  const result = await execute({
+    demo: false,
+    authorizer: async (request) => ({ ...await boundAuthorizer(request), token: 'grant-' + ++grants }),
+    checkoutMode: 'custom',
+    checkoutResponse: (input) => JSON.parse(input.body!).checkout_ui_mode ? undefined : unsupportedMode,
+  });
+  assert.equal(result.finish.status, 'completed', result.finish.error);
+  const creates = result.requests.filter((r) => r.url.endsWith('/payments/checkout'));
+  assert.equal(creates.length, 2);
+  assert.equal(creates[0].headers?.['openai-sentinel-token'], 'grant-1');
+  assert.equal(creates[1].headers?.['openai-sentinel-token'], 'grant-2');
+  assertHostedCreate(creates[1]);
+  assert.deepEqual(
+    result.commands.filter((c) => c.action === 'step' && c.body.step.name === '创建支付链接' && c.body.step.status !== 'running')
+      .map((c) => c.body.step.request.checkoutMode),
+    ['custom', 'hosted'],
+  );
+  assert.equal(result.finish.context.checkoutMode, 'hosted');
+});
+
+test('two explicit mode rejections end the attempt without a third create or a card', async () => {
+  const result = await execute({
+    demo: false, authorizer: boundAuthorizer, checkoutMode: 'hosted', checkoutResponse: unsupportedMode,
+  });
+  const creates = result.requests.filter((r) => r.url.endsWith('/payments/checkout'));
+  assert.equal(creates.length, 2);
+  assertHostedCreate(creates[0]);
+  assert.equal(JSON.parse(creates[1].body!).entry_point, 'all_plans_pricing_modal');
+  assert.equal(creates[1].headers?.['x-openai-checkout-source'], 'chatgpt_web_merged');
+  assert.equal(result.finish.status, 'failed');
+  assert.equal(result.finish.failureRetryable, false);
+  assert.ok(!result.commands.some((c) => c.action === 'card' || c.action === 'authorize'));
+});
+
+test('hosted fallback stops before card access if it is unavailable or returns the declined custom mode', async () => {
+  for (const checkoutResponse of [
+    unsupportedMode,
+    { status: 200, headers: {}, body: '', data: {
+      checkout_session_id: 'oaics_other', checkout_ui_mode: 'custom', url: null,
+    } },
+  ]) {
+    const result = await execute({
+      demo: false, authorizer: boundAuthorizer, checkoutMode: 'hosted',
+      checkoutModeFallbackFrom: 'custom', checkoutResponse,
+    });
+    const creates = result.requests.filter((r) => r.url.endsWith('/payments/checkout'));
+    assert.equal(creates.length, 1);
+    assertHostedCreate(creates[0]);
+    assert.equal(result.finish.status, 'failed');
+    assert.equal(result.finish.failureRetryable, false);
+    assert.match(result.finish.error, /hosted.*custom.*拒付/);
+    assert.equal(result.assignment.run.paymentSubmitted, false);
+    assert.ok(!result.commands.some((c) => c.action === 'card' || c.action === 'authorize'));
+    assert.ok(!result.requests.some((r) => r.url.endsWith('/checkout/taxes')));
+  }
 });
 
 test('a checkout of another selected type stops before card access and never switches routes', async () => {
@@ -2624,6 +2706,7 @@ test('hosted create response whose labels still say custom is adopted by its ses
     demo: false,
     authorizer: boundAuthorizer,
     checkoutMode: 'hosted',
+    checkoutModeFallbackFrom: 'custom',
     checkoutResponse: {
       status: 200,
       headers: {},
@@ -2640,6 +2723,7 @@ test('hosted create response whose labels still say custom is adopted by its ses
     taxStripe: { id: checkoutId },
   });
   assert.equal(result.assignment.context.checkout!.id, checkoutId);
+  assertHostedCreate(result.requests.find((r) => r.url.endsWith('/payments/checkout'))!);
   assert.equal(result.assignment.context.checkoutMode, 'hosted');
   assert.equal(result.assignment.context.officialCheckoutMode, undefined);
   assert.ok(!/类型不匹配|结账模式/.test(result.finish.error || ''), result.finish.error);
