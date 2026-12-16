@@ -100,6 +100,12 @@ export class DemoTransport implements Transport {
         },
       };
     else if (u.pathname.endsWith('/stripe_client_bootstrap')) data = { publishable_key: 'pk_test_demo' };
+    else if (u.hostname === 'm.stripe.com' && u.pathname === '/6')
+      data = {
+        muid: '11111111-2222-4333-8444-555555555555aaaaaaaa',
+        guid: '66666666-7777-4888-9999-aaaaaaaaaaaabbbbbbbb',
+        sid: 'cccccccc-dddd-4eee-8fff-00000000000011111111',
+      };
     else if (u.pathname.startsWith('/v1/payment_pages/')) {
       if (u.pathname.endsWith('/confirm')) this.hostedConfirmed = true;
       data = {

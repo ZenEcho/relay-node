@@ -78,28 +78,45 @@ test('demo executions never call the upstream', async () => {
   assert.equal(f.context.stripeDevice, undefined);
 });
 
-test('an unusable payload is audited and leaves the fallback identity in place', async () => {
+test('an unusable payload is audited and stops for an environment rewrite', async () => {
   const f = fixture({
     request: async () => ({ status: 200, headers: {}, body: '{}', data: { muid: 'short' } }),
   });
-  const device = await issueStripeDevice(f.services);
-  assert.equal(device, undefined);
+  await assert.rejects(issueStripeDevice(f.services), (error: any) => {
+    assert.equal(error.code, 'STRIPE_DEVICE_UNREGISTERED');
+    assert.match(error.message, /停止付款并重写环境/);
+    return true;
+  });
   assert.equal(f.context.stripeDevice, undefined);
+  assert.equal(f.context.environmentRewriteRequired.reason, 'stripe_device');
+  assert.ok(Number.isFinite(Date.parse(f.context.environmentRewriteRequired.at)));
   assert.equal(f.logs.at(-1).status, 'failed');
-  assert.match(f.logs.at(-1).error, /未返回有效的设备标识/);
+  assert.match(f.logs.at(-1).error, /停止付款并重写环境/);
 });
 
-test('a transport failure never blocks the payment path', async () => {
+test('a transport failure never continues to payment with placeholder identifiers', async () => {
   const f = fixture({
     request: async () => {
       throw new Error('upstream transport failed');
     },
   });
-  const device = await issueStripeDevice(f.services);
-  assert.equal(device, undefined);
+  await assert.rejects(issueStripeDevice(f.services), /upstream transport failed/);
   assert.equal(f.context.stripeDevice, undefined);
+  assert.equal(f.context.environmentRewriteRequired.reason, 'stripe_device');
   assert.equal(f.logs.at(-1).status, 'failed');
-  assert.match(f.logs.at(-1).error, /未能向 m\.stripe\.com 登记/);
+  assert.match(f.logs.at(-1).error, /停止付款并重写环境/);
+});
+
+test('a rejected envelope that still cannot mint also stops for an environment rewrite', async () => {
+  const f = fixture({
+    request: async () => {
+      throw new UpstreamError('HTTP 400：bad request', 400, {});
+    },
+  });
+  await assert.rejects(issueStripeDevice(f.services), /HTTP 400/);
+  assert.equal(f.context.stripeDevice, undefined);
+  assert.equal(f.context.environmentRewriteRequired.reason, 'stripe_device');
+  assert.equal(f.logs.at(-1).status, 'failed');
 });
 
 test('the minted device rewrites the Stripe cookies the confirmation token will name', async () => {

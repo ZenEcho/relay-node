@@ -8,7 +8,9 @@ import type { ExecutionServices } from './services.js';
 // method built from it names a device Stripe actually issued instead of a UUID
 // nobody has ever seen. The body carries the browser signals that describe this
 // order's exit; the endpoint also answers an empty object, so a schema change
-// costs the signals, never the device.
+// costs the signals, never the device. If no real device can be minted we stop
+// before card selection and ask the controller to rewrite the environment — a
+// locally generated placeholder identity is worse than no attempt at all.
 const DEVICE_ENDPOINT = 'https://m.stripe.com/6';
 // Observed shape: canonical UUID plus an 8-hex suffix (44 characters).
 const DEVICE_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}[0-9a-f]{0,24}$/i;
@@ -53,14 +55,18 @@ export async function issueStripeDevice(services: ExecutionServices) {
     }
     payload = response.data;
   } catch (error) {
+    context.environmentRewriteRequired = {
+      reason: 'stripe_device',
+      at: new Date().toISOString(),
+    };
     await services.log({
       name: '登记本单 Stripe 设备',
       status: 'failed',
       category: 'event',
       response: { registered: false },
-      error: '未能向 m.stripe.com 登记本单设备，付款将使用环境内置标识',
+      error: '未能向 m.stripe.com 登记本单设备，停止付款并重写环境',
     });
-    return;
+    throw error;
   }
   const device = {
     muid: String(payload?.muid ?? ''),
@@ -68,14 +74,20 @@ export async function issueStripeDevice(services: ExecutionServices) {
     sid: String(payload?.sid ?? ''),
   };
   if (![device.muid, device.guid, device.sid].every((id) => DEVICE_ID.test(id))) {
+    context.environmentRewriteRequired = {
+      reason: 'stripe_device',
+      at: new Date().toISOString(),
+    };
     await services.log({
       name: '登记本单 Stripe 设备',
       status: 'failed',
       category: 'event',
       response: { registered: false },
-      error: 'm.stripe.com 未返回有效的设备标识，付款将使用环境内置标识',
+      error: 'm.stripe.com 未返回有效的设备标识，停止付款并重写环境',
     });
-    return;
+    throw Object.assign(new Error('m.stripe.com 未返回有效的设备标识，停止付款并重写环境'), {
+      code: 'STRIPE_DEVICE_UNREGISTERED',
+    });
   }
   context.stripeDevice = device;
   // 铸出来的三元组必须同时落到 .stripe.com 的两个设备 Cookie 上：token 里提

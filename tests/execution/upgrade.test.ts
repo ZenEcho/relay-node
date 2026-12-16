@@ -221,7 +221,7 @@ class UpgradeTransport extends DemoTransport {
       body: JSON.stringify(data),
       data,
     });
-    if (path === '/m.stripe.com/6') return json(MINTED_DEVICE);
+    if (url.hostname === 'm.stripe.com' && path === '/6') return json(MINTED_DEVICE);
     if (path.startsWith('/backend-api/accounts/check/'))
       return json({
         accounts: {

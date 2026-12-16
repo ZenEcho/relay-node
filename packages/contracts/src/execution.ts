@@ -156,6 +156,11 @@ export type RuntimeContext = {
   // absent until the node registers it, and then it outranks the placeholder
   // UUIDs baked into the environment at creation time.
   stripeDevice?: { muid: string; guid: string; sid: string };
+  // Set before any card is requested when the current environment cannot be
+  // used for payment (for example m.stripe.com never issued its device ids).
+  // The next attempt must not continue it: rotate the device and proxy, then
+  // start from a fresh environment.
+  environmentRewriteRequired?: { reason: 'stripe_device'; at: string };
   billing?: Billing | null;
   billingEmailBinding?: BillingEmailBinding;
   // The mode this checkout actually runs in. gpt 官方建单接口可以覆盖工作流的
